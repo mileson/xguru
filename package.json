@@ -1,6 +1,6 @@
 {
   "name": "xguru",
-  "version": "0.1.8",
+  "version": "0.1.9",
   "private": true,
   "description": "蓝V大神 (XGuru): X Creator Rewards earnings estimator, verified views tracker & top posts analyzer Chrome extension (local-only)",
   "repository": {
