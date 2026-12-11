@@ -7,13 +7,28 @@
 
   const E = (root.XP && root.XP.estimate) || (typeof require === 'function' ? require('../core/estimate.js') : null);
   const P = (root.XP && root.XP.parse) || (typeof require === 'function' ? require('../core/parse.js') : null);
+  const R = (root.XP && root.XP.radar) || (typeof require === 'function' ? require('../core/radar.js') : null);
+  const B = (root.XP && root.XP.benchmarks) || (typeof require === 'function' ? require('../core/benchmarks.js') : null);
+  const C = (root.XP && root.XP.copilot) || (typeof require === 'function' ? require('../core/copilot.js') : null);
 
   /* ---------- 语言 ---------- */
 
   let LANG = 'zh';
-  /** setting: 'auto' | 'zh' | 'en'；auto 跟随浏览器语言，中文环境用简体中文，其余用英文 */
+  function detectPageLang() {
+    if (typeof document !== 'undefined') {
+      const docLang = document.documentElement && document.documentElement.lang;
+      if (docLang) return String(docLang).trim();
+      const ck = typeof document.cookie === 'string' ? document.cookie : '';
+      const m = ck.match(/(?:^|;\s*)lang=([^;]+)/);
+      if (m && m[1]) return String(m[1]).trim();
+    }
+    return '';
+  }
+  /** setting: 'auto' | 'zh' | 'en'；auto 优先跟随当前页面语言，再兜底浏览器语言 */
   function resolveLang(setting) {
     if (setting === 'zh' || setting === 'en') return setting;
+    const pageLang = detectPageLang();
+    if (pageLang) return /^zh/i.test(pageLang) ? 'zh' : 'en';
     const nav = typeof navigator !== 'undefined' ? (navigator.languages && navigator.languages[0]) || navigator.language || '' : 'zh';
     return /^zh/i.test(nav) ? 'zh' : 'en';
   }
@@ -242,6 +257,24 @@
       },
     };
     m.pill = pillText(m);
+    m.rateLimitUntil = Number(acct.rateLimitUntil) || 0;
+    m.radar = acct.radar && typeof acct.radar === 'object'
+      ? {
+        items: Array.isArray(acct.radar.items) ? acct.radar.items : [],
+        updatedAt: Number(acct.radar.updatedAt) || 0,
+        lastAutoSyncAt: Number(acct.radar.lastAutoSyncAt) || 0,
+      }
+      : { items: [], updatedAt: 0, lastAutoSyncAt: 0 };
+    m.benchmarks = acct.benchmarks && typeof acct.benchmarks === 'object'
+      ? {
+        list: Array.isArray(acct.benchmarks.list) ? acct.benchmarks.list : [],
+        candidates: Array.isArray(acct.benchmarks.candidates) ? acct.benchmarks.candidates : [],
+        updatedAt: Number(acct.benchmarks.updatedAt) || 0,
+        lastAutoSyncAt: Number(acct.benchmarks.lastAutoSyncAt) || 0,
+      }
+      : { list: [], candidates: [], updatedAt: 0, lastAutoSyncAt: 0 };
+    m.dna = C ? C.extractDna(posts, now) : { samples: [], avgLen: 120 };
+    m.adoptedCount = acct.copilot && Array.isArray(acct.copilot.adopted) ? acct.copilot.adopted.length : 0;
     return m;
   }
 
@@ -795,8 +828,37 @@
     collapse: '<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M5 12h14"/></svg>',
     back: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 18l-6-6 6-6"/></svg>',
     log: '<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/><path d="M12 18v-5"/><path d="M9.5 15.5 12 18l2.5-2.5"/></svg>',
+    tabMe: '<svg class="tab-ic" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 13.5h11"/><path d="M4.2 11V8.2M8 11V4.5M11.8 11V6.5"/></svg>',
+    tabRadar: '<svg class="tab-ic" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.15" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3q1 4 4 6.5t3 5.5a1 1 0 0 1-14 0 5 5 0 0 1 1-3 1 1 0 0 0 5 0c0-2-1.5-3-1.5-5q0-2 2.5-4"/></svg>',
+    tabBench: '<svg class="tab-ic" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="5.6"/><circle cx="8" cy="8" r="2.9"/><circle cx="8" cy="8" r=".9" fill="currentColor" stroke="none"/></svg>',
+    sparkle: '<svg viewBox="0 0 16 16" width="12" height="12" fill="currentColor" aria-hidden="true"><path d="M8 1.2 9.6 6.4 14.8 8 9.6 9.6 8 14.8 6.4 9.6 1.2 8 6.4 6.4Z"/></svg>',
+    plus: '<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" aria-hidden="true"><path d="M8 3v10M3 8h10"/></svg>',
+    trash: '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 4.5h10M6 4.5V3h4v1.5M5 4.5l.5 8.5h5L11 4.5"/></svg>',
+    xLogo: '<svg viewBox="0 0 24 24" width="12" height="12" fill="currentColor" aria-hidden="true"><path d="M18.24 2.25h3.31l-7.23 8.26 8.5 11.24h-6.66l-5.21-6.82-5.97 6.82H1.68l7.73-8.84L1.25 2.25h6.83l4.71 6.23zm-1.16 17.52h1.83L7.08 4.13H5.12z"/></svg>',
     verified: '<svg viewBox="0 0 22 22" width="13" height="13" aria-hidden="true" style="flex:none"><path fill="#1d9bf0" d="M20.396 11c-.018-.646-.215-1.275-.57-1.816-.354-.54-.852-.972-1.438-1.246.223-.607.27-1.264.14-1.897-.131-.634-.437-1.218-.882-1.687-.47-.445-1.053-.75-1.687-.882-.633-.13-1.29-.083-1.897.14-.273-.587-.704-1.086-1.245-1.44S11.647 1.62 11 1.604c-.646.017-1.273.213-1.813.568s-.969.854-1.24 1.44c-.608-.223-1.267-.272-1.902-.14-.635.13-1.22.436-1.69.882-.445.47-.749 1.055-.878 1.688-.13.633-.08 1.29.144 1.896-.587.274-1.087.705-1.443 1.245-.356.54-.555 1.17-.574 1.817.02.647.218 1.276.574 1.817.356.54.856.972 1.443 1.245-.224.606-.274 1.263-.144 1.896.13.634.433 1.218.877 1.688.47.443 1.054.747 1.687.878.633.132 1.29.084 1.897-.136.274.586.705 1.084 1.246 1.439.54.354 1.17.551 1.816.569.647-.016 1.276-.213 1.817-.567s.972-.854 1.245-1.44c.604.239 1.266.296 1.903.164.636-.132 1.22-.447 1.68-.907.46-.46.776-1.044.908-1.681s.075-1.299-.165-1.903c.586-.274 1.084-.705 1.439-1.246.354-.54.551-1.17.569-1.816z"/><path fill="#fff" d="M9.662 14.85l-3.429-3.428 1.293-1.302 2.072 2.072 4.4-4.794 1.347 1.246z"/></svg>',
   };
+
+  const MASCOT_CLOUD_SVG = `<svg class="cp-mascot-svg" viewBox="0 0 88 80" width="66" height="60" aria-hidden="true">
+    <path class="cp-m-star" fill="#f5b301" d="M14 14 16.3 20.7 23 23 16.3 25.3 14 32 11.7 25.3 5 23 11.7 20.7Z"/>
+    <g class="cp-m-body">
+      <path fill="#1d9bf0" d="M48 11c5.2 0 9.7 3 11.7 7.4 4.8-.6 9.7 1.7 12.2 6.1 2.4 4.3 1.9 9.5-.9 13.3 3.7 3.2 4.8 8.6 2.3 13.1-2.5 4.6-7.7 6.8-12.7 5.7-2.4 4.4-7.1 7.2-12.6 7.2-5.4 0-10.1-2.8-12.5-7.1-5 1.1-10.2-1.2-12.7-5.8-2.4-4.5-1.4-9.8 2.3-13-2.9-3.8-3.3-9-1-13.3 2.5-4.4 7.4-6.7 12.2-6.1C38.3 14 42.8 11 48 11Z"/>
+      <g class="cp-m-eyes">
+        <rect fill="#ffffff" x="39" y="29" width="5.5" height="10" rx="2.75" transform="rotate(-8 41.7 34)"/>
+        <rect fill="#ffffff" x="51" y="29" width="5.5" height="10" rx="2.75" transform="rotate(6 53.7 34)"/>
+      </g>
+      <path d="M43 44.5c2.2 2.2 6.8 2.2 9 0" fill="none" stroke="#ffffff" stroke-width="2.8" stroke-linecap="round"/>
+      <path class="cp-m-arm-l" d="M28 50c-3.5 3.8-4 8.2-1.5 11.2 2.2 2.6 6.2 2.4 8.5-.4" fill="none" stroke="#1d9bf0" stroke-width="7.5" stroke-linecap="round"/>
+      <path class="cp-m-arm-r" d="M68 50c3.5 3.8 4 8.2 1.5 11.2-2.2 2.6-6.2 2.4-8.5-.4" fill="none" stroke="#1d9bf0" stroke-width="7.5" stroke-linecap="round"/>
+    </g>
+  </svg>`;
+
+  const MASCOT_MINI_SVG = `<svg class="xguru-feed-mascot" viewBox="0 0 88 80" width="16" height="15" aria-hidden="true">
+    <path fill="#f5b301" d="M14 14 16.3 20.7 23 23 16.3 25.3 14 32 11.7 25.3 5 23 11.7 20.7Z"/>
+    <path fill="#1d9bf0" d="M48 11c5.2 0 9.7 3 11.7 7.4 4.8-.6 9.7 1.7 12.2 6.1 2.4 4.3 1.9 9.5-.9 13.3 3.7 3.2 4.8 8.6 2.3 13.1-2.5 4.6-7.7 6.8-12.7 5.7-2.4 4.4-7.1 7.2-12.6 7.2-5.4 0-10.1-2.8-12.5-7.1-5 1.1-10.2-1.2-12.7-5.8-2.4-4.5-1.4-9.8 2.3-13-2.9-3.8-3.3-9-1-13.3 2.5-4.4 7.4-6.7 12.2-6.1C38.3 14 42.8 11 48 11Z"/>
+    <rect fill="#ffffff" x="39" y="29" width="5.5" height="10" rx="2.75" transform="rotate(-8 41.7 34)"/>
+    <rect fill="#ffffff" x="51" y="29" width="5.5" height="10" rx="2.75" transform="rotate(6 53.7 34)"/>
+    <path d="M43 44.5c2.2 2.2 6.8 2.2 9 0" fill="none" stroke="#ffffff" stroke-width="2.8" stroke-linecap="round"/>
+  </svg>`;
 
   function renderSkeleton() {
     return `<div class="skel-overlay" aria-label="${L('正在同步数据', 'Syncing data')}">
@@ -902,6 +964,29 @@
           <div class="set-lbl">${L('语言', 'Language')}</div>
           <div class="segs lang-segs" data-set-choice="lang" data-val="${esc(lang)}">
             ${[['auto', L('跟随浏览器', 'Auto')], ['zh', '简体中文'], ['en', 'English']].map(([v, n]) => `<button type="button" class="seg${lang === v ? ' on' : ''}" data-act="set-choice" data-v="${v}">${n}</button>`).join('')}
+          </div>
+        </div>
+        <div class="set-field">
+          <div class="set-persona-box">
+            <div class="set-persona-head">
+              <span class="set-mascot" aria-hidden="true">${MASCOT_CLOUD_SVG}</span>
+              <div class="set-persona-meta">
+                <div class="set-subhead">
+                  <span>${L('小精灵设定', 'Spirit instructions')}</span>
+                </div>
+                <div class="set-hint">${L('创作小精灵将严格遵循自定义的创作设定要求', 'The writing spirit strictly follows your custom style instructions')}</div>
+              </div>
+            </div>
+            <textarea class="set-textarea" rows="3" maxlength="2000" data-set-textarea="copilotPersona" placeholder="${L('例如：口语化短句、每段不超过 2 句、少用破折号、多讲实操细节、结尾加一句开放提问…', 'e.g. Short conversational sentences, max 2 lines per paragraph, concrete takeaways, end with a question…')}">${esc(s.copilotPersona || '')}</textarea>
+          </div>
+          <div class="segs lang-segs" data-set-choice="aiProvider" data-val="${esc(s.aiProvider === 'openai-compatible' ? 'openai-compatible' : 'x-grok')}">
+            <button type="button" class="seg${s.aiProvider !== 'openai-compatible' ? ' on' : ''}" data-act="set-choice" data-v="x-grok">${L('X 内置 Grok（免 Key）', 'X Grok (no key)')}</button>
+            <button type="button" class="seg${s.aiProvider === 'openai-compatible' ? ' on' : ''}" data-act="set-choice" data-v="openai-compatible">${L('自定义 API', 'Custom API')}</button>
+          </div>
+          <div class="set-api-box${s.aiProvider === 'openai-compatible' ? '' : ' hidden'}" data-api-box="1">
+            <input type="text" class="set-inp" data-set-str="aiBaseUrl" value="${esc(s.aiBaseUrl || '')}" placeholder="Base URL (https://api.deepseek.com/v1)">
+            <input type="text" class="set-inp" data-set-str="aiModel" value="${esc(s.aiModel || '')}" placeholder="${L('模型名（如 deepseek-chat）', 'Model (e.g. gpt-4o-mini)')}">
+            <input type="password" class="set-inp" data-set-aikey="1" value="${esc((ui && ui.aiKeyMasked) || '')}" placeholder="${L('API Key（仅存本机）', 'API Key (stored locally)')}">
           </div>
         </div>
       </div>
@@ -1023,7 +1108,7 @@
         ${ONBOARD_SVGS.done}
         <div class="ob-info">
           <div class="ob-sh"><span class="ob-num ok">✓</span><b>${L('完成！常驻 X 右侧栏', 'Done! Lives in your X sidebar')}</b></div>
-          <div class="ob-sd">${L('回到主页自动刷新收益与爆款榜', 'Earnings and top posts refresh on Home')}</div>
+          <div class="ob-sd">${L('回到主页自动刷新收益、热点、对标与蓝 V 小精灵 AI 写稿', 'Earnings, hot radar, watchlist & AI drafts on Home')}</div>
         </div>
       </div>
     </div>`;
@@ -1063,14 +1148,84 @@
     </div>`;
   }
 
-  function renderCelebrateModal(m, logo) {
+  function renderCelebrateModal(m, logo, ui) {
+    ui = ui || {};
+    if (ui.celebrateStep === 'spirit') {
+      const chips = LANG === 'en'
+        ? [
+          { id: 'quote', iconPath: 'icons/tpl-quote.png', label: 'Short & punchy', val: 'Short & punchy, conversational tone' },
+          { id: 'checklist', iconPath: 'icons/tpl-checklist.png', label: 'Bullet list', val: 'Lead with conclusion, 3 tight bullets' },
+          { id: 'contrarian', iconPath: 'icons/tpl-contrarian.png', label: 'Sharp take', val: 'Sharp contrarian take + open question' },
+          { id: 'story', iconPath: 'icons/tpl-story.png', label: 'Before / After', val: 'Concrete before/after workflow details' },
+        ]
+        : [
+          { id: 'quote', iconPath: 'icons/tpl-quote.png', label: '口语短句', val: '口语短句，少用破折号' },
+          { id: 'checklist', iconPath: 'icons/tpl-checklist.png', label: '干货清单', val: '干货清单，结论先行' },
+          { id: 'contrarian', iconPath: 'icons/tpl-contrarian.png', label: '犀利观点', val: '观点犀利，结尾加开放提问' },
+          { id: 'story', iconPath: 'icons/tpl-story.png', label: '实操对比', val: '多讲实操细节，真实对比变化' },
+        ];
+      const draftVal = ui.celebratePersonaDraft !== undefined
+        ? ui.celebratePersonaDraft
+        : ((m.settings && m.settings.copilotPersona) || '');
+      const draftStr = String(draftVal || '');
+      const placeholder = L(
+        '例如：口语短句、少用破折号、多讲实操细节…',
+        'e.g. Short punchy lines, concrete takeaways…',
+      );
+      const spiritCardsHtml = chips.map((c) => {
+        const ic = copilotTplIconUrl(c);
+        const on = draftStr.includes(c.val);
+        return `<button type="button" class="cp-tpl celeb-spirit-card${on ? ' on' : ''}" data-act="celebrate-persona-chip" data-v="${esc(c.val)}" aria-pressed="${on ? 'true' : 'false'}" title="${esc(c.val)}">${ic ? `<img class="cp-tpl-ic" src="${esc(ic)}" alt="" aria-hidden="true">` : ''}<span class="cp-tpl-lb">${esc(c.label)}</span></button>`;
+      }).join('');
+      return `<div class="ob-backdrop" data-act="dismiss-celebrate">
+        <div class="ob-modal celeb-modal celeb-spirit" role="dialog" aria-modal="true" aria-label="${L('定制你的蓝V小精灵', 'Meet your AI Spirit')}" data-stop="1">
+          <div class="ob-mhead celeb-mhead has-back">
+            <button type="button" class="celeb-back" data-act="celebrate-back">← ${L('返回', 'Back')}</button>
+            <button type="button" class="ob-close" data-act="dismiss-celebrate" title="${L('关闭', 'Close')}" aria-label="${L('关闭', 'Close')}">✕</button>
+          </div>
+          <div class="celeb-body celeb-spirit-body">
+            <div class="celeb-spirit-hero">
+              <span class="celeb-spirit-mascot">${MASCOT_CLOUD_SVG}</span>
+              <div class="celeb-speech">${L('告诉我你的口吻，之后都按你的风格写～', "Tell me your style — I'll draft in your voice!")}</div>
+            </div>
+            <div class="celeb-title">${L('定制你的蓝V小精灵', 'Meet your AI Spirit')}</div>
+            <div class="celeb-spirit-grid cp-tpl-row" role="group" aria-label="${esc(L('选择常用写作风格', 'Quick style cards'))}">${spiritCardsHtml}</div>
+            <textarea class="celeb-textarea" rows="3" maxlength="2000" data-celeb-persona="1" placeholder="${placeholder}">${esc(draftVal)}</textarea>
+            <div class="celeb-trust">
+              <div class="celeb-trust-row">
+                <span class="celeb-trust-ic" aria-hidden="true">✦</span>
+                <span>${L('默认用你自己的 X Grok，无需填 Key', 'Uses your own X Grok · no key needed')}</span>
+              </div>
+              <div class="celeb-trust-row">
+                <span class="celeb-trust-ic" aria-hidden="true">⇄</span>
+                <span>${L('支持在设置里随时切换自定义 API', 'Switch to a custom API anytime in Settings')}</span>
+              </div>
+              <div class="celeb-trust-row">
+                <span class="celeb-trust-ic" aria-hidden="true">🛡</span>
+                <span>${L('数据仅存本地，100% 归你所有', 'Local-only storage · 100% your data')}</span>
+              </div>
+            </div>
+            <div class="celeb-actions split">
+              <button type="button" class="celeb-btn ghost" data-act="celebrate-home">${L('稍后再设', 'Later')}</button>
+              <button type="button" class="celeb-btn primary" data-act="celebrate-save-spirit">${L('保存并回主页', 'Save & start')}</button>
+            </div>
+            <button type="button" class="celeb-foot-link" data-act="celebrate-open-api">${L('去配置自定义 API →', 'Custom API →')}</button>
+          </div>
+        </div>
+      </div>`;
+    }
     const sparks = Array.from({ length: 8 }, (_, i) => `<i class="sp sp-${i + 1}"></i>`).join('');
     const sub = m.isEnrolled
-      ? L('曝光、收益与爆款数据已全部同步，之后将自动保持最新', 'Views, rewards, and top posts are synced and will stay up to date automatically')
-      : L('曝光、达标进度与爆款数据已全部同步，之后将自动保持最新', 'Views, eligibility progress, and top posts are synced and will stay up to date automatically');
+      ? L('数据已同步，创作副驾已就绪', 'Synced and ready on Home')
+      : L('进度已同步，创作副驾已就绪', 'Progress synced and ready on Home');
     const step2Label = m.isEnrolled
       ? L('创作者收益与状态已同步', 'Creator rewards & status synced')
       : L('收益门槛与进度已同步', 'Eligibility & progress synced');
+    const perks = [
+      L('24h 热点雷达', '24h hot-post radar'),
+      L('对标账号近期爆款', 'Creator watchlist hits'),
+      L('蓝 V 小精灵 AI 写稿', 'Copilot AI tweet drafts'),
+    ];
     return `<div class="ob-backdrop" data-act="dismiss-celebrate">
       <div class="ob-modal celeb-modal" role="dialog" aria-modal="true" aria-label="${L('恭喜你，加入蓝V大神', 'Welcome to XGuru!')}" data-stop="1">
         <div class="ob-mhead celeb-mhead">
@@ -1087,17 +1242,576 @@
           <div class="celeb-title">${L('恭喜你，加入蓝V大神', 'Welcome to XGuru!')}</div>
           <div class="celeb-sub">${sub}</div>
           <div class="celeb-list">
-            <div class="celeb-list-in">
-              <div class="celeb-item"><span class="celeb-ck">✓</span><span>${L('曝光趋势已同步', 'Views & trends synced')}</span></div>
-              <div class="celeb-item"><span class="celeb-ck">✓</span><span>${step2Label}</span></div>
-              <div class="celeb-item"><span class="celeb-ck">✓</span><span>${L('近期爆款榜已就绪', 'Top posts ready')}</span></div>
+            <div class="celeb-list-in celeb-grid">
+              <div class="celeb-col">
+                <div class="celeb-item"><span class="celeb-ck">✓</span><span>${L('曝光趋势已同步', 'Views & trends synced')}</span></div>
+                <div class="celeb-item"><span class="celeb-ck">✓</span><span>${step2Label}</span></div>
+                <div class="celeb-item"><span class="celeb-ck">✓</span><span>${L('近期爆款榜已就绪', 'Top posts ready')}</span></div>
+              </div>
+              <div class="celeb-col">
+                ${perks.map((p) => `<div class="celeb-item"><span class="celeb-ck perk" aria-hidden="true">✦</span><span>${p}</span></div>`).join('')}
+              </div>
             </div>
           </div>
-          <div class="celeb-actions">
-            <button type="button" class="celeb-btn primary" data-act="celebrate-home">${L('回到主页', 'Go to Home')}</button>
+          <div class="celeb-actions celeb-actions-stack">
+            <button type="button" class="celeb-btn primary" data-act="celebrate-next-spirit">${L('下一步：配置小精灵设定 →', 'Next: Set up AI Spirit →')}</button>
+            <button type="button" class="celeb-skip-link" data-act="celebrate-home">${L('先跳过，回到主页', 'Skip to Home')}</button>
           </div>
         </div>
       </div>
+    </div>`;
+  }
+
+  function fmtVelocity(v) {
+    if (!Number.isFinite(v) || v <= 0) return '0/h';
+    if (v >= 1000000) return `${(v / 1000000).toFixed(1)}M/h`;
+    if (v >= 1000) return `${(v / 1000).toFixed(1)}k/h`;
+    return `${Math.round(v)}/h`;
+  }
+
+  function renderVelocityBadge(v) {
+    const num = Number.isFinite(v) && v > 0 ? v : 0;
+    const tier = num >= 10000 ? 'hot' : (num >= 1000 ? 'rising' : 'calm');
+    const icon = tier === 'hot' ? '🔥' : (tier === 'rising' ? '🚀' : '🌱');
+    const tip = L(
+      `曝光流速：约 ${Math.round(num).toLocaleString('en-US')}/小时`,
+      `Velocity: ~${Math.round(num).toLocaleString('en-US')} views/hour`,
+    );
+    return `<span class="vel-pill vel-${tier}" title="${esc(tip)}">${icon} ${esc(fmtVelocity(num))}</span>`;
+  }
+
+  function pickTweetText(t) {
+    if (R && typeof R.pickDisplayText === 'function') return R.pickDisplayText(t, LANG);
+    if (!t) return '';
+    const orig = String(t.text || '');
+    const tr = String(t.translatedText || '').trim();
+    if (!tr) return orig;
+    const dst = String(t.translatedLang || '').toLowerCase();
+    if (!dst || dst.startsWith(LANG === 'en' ? 'en' : 'zh')) return tr;
+    return orig;
+  }
+
+  function tweetTitleAttr(t) {
+    const disp = pickTweetText(t);
+    const orig = String((t && t.text) || '');
+    if (disp && orig && disp !== orig) {
+      return `${disp}\n\n${L('原文：', 'Original: ')}${orig}`;
+    }
+    return orig || disp;
+  }
+
+  function renderPanelTabs(m) {
+    const tab = (m.settings && m.settings.panelTab) || 'me';
+    const highMatches = (m.radar && m.radar.items || []).filter((t) => t && t.isHighMatch).length;
+    const candCount = (m.benchmarks && m.benchmarks.candidates || []).length;
+    const item = (id, icon, label, badge) =>
+      `<button type="button" class="seg panel-tab${tab === id ? ' on' : ''}" data-act="panel-tab" data-v="${id}">${icon}<span>${label}</span>${badge ? `<em class="pt-badge">${badge}</em>` : ''}</button>`;
+    return `<div class="panel-tabs segs" role="tablist">
+      ${item('me', ICONS.tabMe, L('我的', 'Me'), 0)}
+      ${item('radar', ICONS.tabRadar, L('热点', 'Hot'), highMatches > 0 && tab !== 'radar' ? Math.min(9, highMatches) : 0)}
+      ${item('benchmarks', ICONS.tabBench, L('对标', 'Watch'), candCount > 0 && tab !== 'benchmarks' ? Math.min(9, candCount) : 0)}
+    </div>`;
+  }
+
+  function renderRadarTab(m, ui) {
+    const s = m.settings || {};
+    const filter = s.radarFilter || 'all';
+    const allItems = (m.radar && Array.isArray(m.radar.items)) ? m.radar.items : [];
+    const bmHandles = new Set(((m.benchmarks && m.benchmarks.list) || []).map((b) => String(b.handle || '').toLowerCase()));
+    const shown = allItems.filter((t) => {
+      if (filter === 'match') return !!t.isHighMatch;
+      if (filter === 'fast') return (t.velocity || 0) >= 2000;
+      return true;
+    }).slice(0, 15);
+
+    const limited = m.rateLimitUntil && m.rateLimitUntil > m.now;
+    const coolMin = limited ? Math.max(1, Math.ceil((m.rateLimitUntil - m.now) / 60000)) : 0;
+    const syncText = limited
+      ? L(`已触发限流保护，约 ${coolMin} 分钟后恢复`, `Rate-limit pause (~${coolMin}m left)`)
+      : (ui.radarSyncing
+        ? L('正在刷新热点…', 'Refreshing feed…')
+        : (m.radar && m.radar.updatedAt
+          ? L(`${fmtAgo(m.radar.updatedAt, m.now)}更新 · 每 15 分钟自动同步`, `Updated ${fmtAgo(m.radar.updatedAt, m.now)} · Auto 15m`)
+          : L('浏览主页或点刷新捕获圈内 24h 热帖', 'Browse Home or refresh to capture 24h hot posts')));
+
+    const filters = [
+      ['all', L('全部', 'All')],
+      ['match', L('高匹配', 'Best Match')],
+      ['fast', L('高流速', 'Fastest')],
+    ].map(([k, lb]) => `<button type="button" class="pill-f${filter === k ? ' on' : ''}" data-act="radar-filter" data-v="${k}">${lb}</button>`).join('');
+
+    const toolbar = `<div class="sub-bar">
+      <div class="pill-filters">${filters}</div>
+      <button type="button" class="mini-act${ui.radarSyncing ? ' busy' : ''}" data-act="radar-sync"${ui.radarSyncing || limited ? ' disabled' : ''}>${ui.radarSyncing ? L('刷新中', 'Syncing') : L('刷新热点', 'Refresh')}</button>
+    </div>
+    <div class="sub-status${limited ? ' warn' : ''}">${esc(syncText)}</div>`;
+
+    if (!shown.length) {
+      const emptyMsg = filter !== 'all' && allItems.length
+        ? L('当前筛选下暂无热帖，试试切换到「全部」或继续刷一会儿时间线。', 'No posts match this filter yet. Switch to All or keep scrolling X.')
+        : L('暂无 24h 热帖。刷一下 X 首页时间线，或点击右上角「刷新热点」即可自动捕获圈内起势内容。', 'No 24h hot posts yet. Scroll your X Home feed or click Refresh above.');
+      return `${toolbar}<div class="empty-card">${emptyMsg}</div>`;
+    }
+
+    const rows = shown.map((t, i) => {
+      const rankCls = i < 3 ? ` r${i + 1}` : '';
+      const isBm = bmHandles.has(String(t.authorHandle || '').toLowerCase());
+      const displayText = pickTweetText(t);
+      const snippet = [...displayText].slice(0, 60).join('') + ([...displayText].length > 60 ? '…' : '');
+      const authorLabel = t.authorName || ('@' + (t.authorHandle || ''));
+      const initial = (t.authorName || t.authorHandle || '?').slice(0, 1).toUpperCase();
+      const avaHtml = t.authorAvatar
+        ? `<img class="cp-ava" src="${esc(t.authorAvatar)}" alt="">`
+        : `<span class="cp-ava fb" aria-hidden="true">${esc(initial)}</span>`;
+      return `<div class="cp-row${rankCls}">
+        <span class="n">${i + 1}</span>
+        <div class="cp-row-main">
+          <a class="cp-row-link" href="${esc(t.url)}" target="_blank" rel="noopener" title="${esc(tweetTitleAttr(t))}">
+            <span class="cp-row-txt">${esc(snippet)}</span>
+          </a>
+          <div class="cp-row-meta">
+            <span class="cp-author-wrap" title="@${esc(t.authorHandle || '')}">${avaHtml}<span class="cp-author">${esc(authorLabel)}</span></span>
+            ${renderVelocityBadge(t.velocity)}
+            <span>· ${L('互动', 'Eng')} ${(Number(t.engRate || 0) * 100).toFixed(1)}%</span>
+          </div>
+          <div class="cp-row-foot">
+            <span class="cp-row-tags">${t.isHighMatch ? `<span class="cp-tag">${L('高匹配', 'Match')}</span>` : ''}</span>
+            <div class="cp-row-btns">
+              ${isBm ? '' : `<button type="button" class="chip-xs" data-act="bm-quick-add" data-v="${esc(t.authorHandle)}" title="${L('加入对标账号', 'Add to Watchlist')}">+ ${L('对标', 'Watch')}</button>`}
+              <button type="button" class="chip-xs pri" data-act="copilot-open" data-src="radar" data-v="${esc(t.id)}">${ICONS.sparkle}<span>${L('借势写', 'Draft')}</span></button>
+            </div>
+          </div>
+        </div>
+      </div>`;
+    }).join('');
+
+    return `${toolbar}<div class="cp-list">${rows}</div>`;
+  }
+
+  function renderBenchmarksTab(m, ui) {
+    const s = m.settings || {};
+    const bms = (m.benchmarks && Array.isArray(m.benchmarks.list)) ? m.benchmarks.list : [];
+    const cands = (m.benchmarks && Array.isArray(m.benchmarks.candidates)) ? m.benchmarks.candidates : [];
+    const limited = m.rateLimitUntil && m.rateLimitUntil > m.now;
+
+    if (ui.bmDetailHandle) {
+      const target = bms.find((b) => String(b.handle || '').toLowerCase() === String(ui.bmDetailHandle).toLowerCase());
+      if (!target) {
+        return `<div class="empty-card">${L('未找到该对标账号', 'Creator not found')} <button type="button" class="chip-xs" data-act="bm-back">${L('返回', 'Back')}</button></div>`;
+      }
+      const rangeDays = s.bmRange === 30 ? 30 : 7;
+      const sortBy = s.bmSort === 'velocity' ? 'velocity' : 'views';
+      const detail = B ? B.getBenchmarkTopPosts(target, { rangeDays, sortBy, now: m.now, limit: 8, lang: LANG }) : { top: [], summary: '' };
+      const fetching = ui.bmFetchingHandle && ui.bmFetchingHandle.toLowerCase() === target.handle.toLowerCase();
+
+      const header = `<div class="bm-dhead">
+        <button type="button" class="back-btn" data-act="bm-back">${ICONS.back}<span>${L('对标近期爆款', 'Creator top posts')}</span></button>
+        <div class="bm-dtools">
+          <button type="button" class="icon-btn${fetching ? ' spinning' : ''}" data-act="bm-refresh-one" data-v="${esc(target.handle)}" title="${L('刷新该账号', 'Refresh creator')}"${fetching || limited ? ' disabled' : ''}>${ICONS.sync}</button>
+          <button type="button" class="icon-btn" data-act="bm-remove" data-v="${esc(target.handle)}" title="${L('移出对标', 'Remove')}">${ICONS.trash}</button>
+        </div>
+      </div>
+      <div class="bm-profile">
+        ${target.avatar ? `<img class="bm-ava" src="${esc(target.avatar)}" alt="">` : `<span class="bm-ava fb">${esc(target.handle.slice(0, 1).toUpperCase())}</span>`}
+        <div class="bm-pinfo">
+          <b>${esc(target.name || target.handle)}</b>
+          <span>@${esc(target.handle)} · ${target.updatedAt ? L(`更新于 ${fmtAgo(target.updatedAt, m.now)}`, `Updated ${fmtAgo(target.updatedAt, m.now)}`) : L('正在拉取…', 'Fetching…')}</span>
+        </div>
+      </div>
+      <div class="tophead small">
+        <span class="segs">
+          <button type="button" class="seg${rangeDays === 7 ? ' on' : ''}" data-act="bm-range" data-v="7">${L('近 7 天', '7 days')}</button>
+          <button type="button" class="seg${rangeDays === 30 ? ' on' : ''}" data-act="bm-range" data-v="30">${L('近 30 天', '30 days')}</button>
+        </span>
+        <span class="segs">
+          <button type="button" class="seg${sortBy === 'views' ? ' on' : ''}" data-act="bm-sort" data-v="views">${L('曝光', 'Views')}</button>
+          <button type="button" class="seg${sortBy === 'velocity' ? ' on' : ''}" data-act="bm-sort" data-v="velocity">${L('流速', 'Velocity')}</button>
+        </span>
+      </div>`;
+
+      if (target.lastError && !detail.top.length) {
+        return `${header}<div class="empty-card warn">${esc(target.lastError)}</div>`;
+      }
+      if (!detail.top.length) {
+        return `${header}<div class="empty-card">${fetching ? L('正在从 X 网页拉取该账号近期推文…', 'Loading creator posts from X…') : L(`近 ${rangeDays} 天暂无归档推文，可点右上角刷新按钮同步。`, `No posts archived in last ${rangeDays} days. Click refresh above.`)}</div>`;
+      }
+
+      const maxMetric = Math.max(1, ...detail.top.map((p) => sortBy === 'velocity' ? (p.velocity || 0) : (p.views || 0)));
+      const ins = detail.summary
+        ? `<div class="insight"><div class="ins-h">${L('爆款特征解读', 'Top post patterns')}</div><div class="ins-b">${esc(detail.summary)}</div></div>`
+        : '';
+      const postsHtml = detail.top.map((p, i) => {
+        const val = sortBy === 'velocity' ? p.velocity : p.views;
+        const pct = Math.max(4, Math.round((val / maxMetric) * 100));
+        const displayText = pickTweetText(p);
+        const snippet = [...displayText].slice(0, 44).join('') + ([...displayText].length > 44 ? '…' : '');
+        return `<div class="cp-row${i < 3 ? ` r${i + 1}` : ''}">
+          <span class="n">${i + 1}</span>
+          <div class="cp-row-main">
+            <a class="cp-row-link" href="${esc(p.url)}" target="_blank" rel="noopener" title="${esc(tweetTitleAttr(p))}">
+              <span class="cp-row-txt">${esc(snippet)}</span>
+            </a>
+            <div class="cp-row-meta">
+              <span class="pbar"><i style="width:${pct}%"></i></span>
+              ${sortBy === 'velocity' ? renderVelocityBadge(p.velocity) : `<b>${esc(fmtCount(p.views))}</b>`}
+              <span>· ${L('互动', 'Eng')} ${(Number(p.engRate || 0) * 100).toFixed(1)}%${p.bookmarks ? ` · ${L('藏', 'Saves')} ${fmtCount(p.bookmarks)}` : ''}</span>
+            </div>
+          </div>
+          <div class="cp-row-btns">
+            <button type="button" class="chip-xs pri" data-act="copilot-open" data-src="bm" data-bm="${esc(target.handle)}" data-v="${esc(p.id)}">${ICONS.sparkle}<span>${L('借势写', 'Draft')}</span></button>
+          </div>
+        </div>`;
+      }).join('');
+      return `${header}${ins}<div class="cp-list">${postsHtml}</div>`;
+    }
+
+    const activeTrack = s.bmTrack || 'all';
+    const tracks = [{ id: 'all', zh: '全部', en: 'All' }].concat(B ? B.PRESET_TRACKS : []);
+    const trackPills = tracks.map((t) =>
+      `<button type="button" class="pill-f${activeTrack === t.id ? ' on' : ''}" data-act="bm-track" data-v="${t.id}">${esc(LANG === 'en' ? t.en : t.zh)}</button>`
+    ).join('');
+
+    const drawerOpen = ui.bmAddOpen != null ? Boolean(ui.bmAddOpen) : !bms.length;
+    const topTools = `<div class="sub-bar bm-top">
+      <div class="pill-filters scroll-x">${trackPills}</div>
+    </div>`;
+    const addBar = `<div class="bm-add-row">
+      <input type="text" class="bm-inp" data-bm-input="1" placeholder="${L('输入 @handle 或主页链接', '@handle or x.com URL')}">
+      <button type="button" class="mini-act solid" data-act="bm-add-submit">${L('添加', 'Add')}</button>
+      <button type="button" class="mini-act bm-discover-btn${drawerOpen ? ' open' : ''}" data-act="bm-toggle-add" aria-expanded="${drawerOpen ? 'true' : 'false'}" title="${drawerOpen ? L('收起推荐博主', 'Hide recommended creators') : L('展开推荐博主', 'Browse recommended creators')}">
+        <span>${L('推荐博主', 'Discover')}</span>
+        <svg class="bm-chev" viewBox="0 0 12 12" width="11" height="11" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 4.5 6 8l3.5-3.5"/></svg>
+      </button>
+    </div>${ui.bmAddError ? `<div class="bm-err">${esc(ui.bmAddError)}</div>` : ''}`;
+
+    let addDrawer = '';
+    if (drawerOpen) {
+      const curTrack = activeTrack === 'all' ? 'ai_tools' : activeTrack;
+      const presets = (B ? B.PRESET_CREATORS : []).filter((p) => activeTrack === 'all' || p.track === curTrack);
+      const bmSet = new Set(bms.map((b) => String(b.handle || '').toLowerCase()));
+      const avatarByHandle = new Map();
+      const radarItems = m && m.radar && Array.isArray(m.radar.items) ? m.radar.items : [];
+      for (const it of radarItems) {
+        const h = String((it && (it.authorHandle || (it.author && it.author.handle) || it.handle)) || '').trim().toLowerCase();
+        const av = String((it && (it.authorAvatar || (it.author && it.author.avatar) || it.avatar)) || '').trim();
+        if (h && av) avatarByHandle.set(h, av);
+      }
+      for (const c of cands) {
+        const h = String((c && c.handle) || '').trim().toLowerCase();
+        const av = String((c && c.avatar) || '').trim();
+        if (h && av) avatarByHandle.set(h, av);
+      }
+      for (const b of bms) {
+        const h = String((b && b.handle) || '').trim().toLowerCase();
+        const av = String((b && b.avatar) || '').trim();
+        if (h && av) avatarByHandle.set(h, av);
+      }
+      if (m && m.handle && m.avatar) {
+        avatarByHandle.set(String(m.handle).trim().toLowerCase(), String(m.avatar).trim());
+      }
+      const candByHandle = new Map();
+      for (const c of cands) {
+        const ch = String((c && c.handle) || '').trim();
+        if (!ch) continue;
+        candByHandle.set(ch.toLowerCase(), {
+          handle: ch,
+          name: String((c && c.name) || ch),
+          avatar: String((c && c.avatar) || ''),
+          maxViews: Number(c && c.maxViews) || 0,
+        });
+      }
+      const seenHandles = new Set();
+      const cards = [];
+      const pushCard = (item, candInfo) => {
+        const ih = String((item && item.handle) || '').trim();
+        const key = ih.toLowerCase();
+        if (!key || seenHandles.has(key)) return;
+        seenHandles.add(key);
+        cards.push({
+          handle: ih,
+          name: String((item && item.name) || (candInfo && candInfo.name) || ih),
+          avatar: String((item && item.avatar) || (candInfo && candInfo.avatar) || ''),
+          isCand: Boolean(candInfo),
+          maxViews: candInfo ? candInfo.maxViews : 0,
+        });
+      };
+      if (activeTrack === 'all') {
+        for (const c of cands) {
+          const key = String((c && c.handle) || '').trim().toLowerCase();
+          if (key) pushCard(c, candByHandle.get(key));
+        }
+        for (const p of presets) pushCard(p, null);
+      } else {
+        for (const p of presets) {
+          const key = String((p && p.handle) || '').trim().toLowerCase();
+          pushCard(p, key ? candByHandle.get(key) || null : null);
+        }
+        for (const c of cands) {
+          const key = String((c && c.handle) || '').trim().toLowerCase();
+          if (key) pushCard(c, candByHandle.get(key));
+        }
+      }
+      const presetChips = cards.map((c) => {
+        const key = c.handle.toLowerCase();
+        const added = bmSet.has(key);
+        const rawAv = avatarByHandle.get(key) || c.avatar || '';
+        const safeAv = /^https?:\/\//i.test(rawAv) ? esc(rawAv) : '';
+        const initCh = (Array.from(String(c.name || c.handle || '?').trim())[0] || '?').toUpperCase();
+        const tagText = c.isCand
+          ? (c.maxViews > 0 ? `🔥 ${esc(fmtCount(c.maxViews))}` : esc(L('同频爆款', 'Spotted')))
+          : '';
+        const titleText = c.isCand
+          ? (c.maxViews > 0
+            ? L(`同频高爆款博主 · 最高曝光 ${fmtCount(c.maxViews)}`, `Spotted creator · Peak ${fmtCount(c.maxViews)}`)
+            : L('同频高爆款博主', 'Spotted creator'))
+          : '';
+        const titleAttr = titleText ? ` title="${esc(titleText)}"` : '';
+        const inner = `<span class="preset-badge" aria-hidden="true">${added ? '✓' : '+'}</span>`
+          + `<span class="preset-ava"><span class="preset-ava-fb">${esc(initCh)}</span>${safeAv ? `<img class="preset-ava-img" src="${safeAv}" alt="" loading="lazy" referrerpolicy="no-referrer">` : ''}</span>`
+          + `<span class="preset-name">${esc(c.name)}</span>`
+          + `<span class="preset-handle">@${esc(c.handle)}</span>`
+          + (tagText ? `<span class="preset-tag" aria-hidden="true">${tagText}</span>` : '');
+        const act = c.isCand ? 'bm-cand-add' : 'bm-add-preset';
+        if (c.isCand && !added) {
+          return `<div class="preset-card is-cand" role="button" tabindex="0" data-act="${act}" data-v="${esc(c.handle)}"${titleAttr}>`
+            + `<button type="button" class="preset-dismiss" data-act="bm-cand-dismiss" data-v="${esc(c.handle)}" title="${L('忽略推荐', 'Dismiss')}" aria-label="${L('忽略推荐', 'Dismiss')}">×</button>`
+            + inner
+            + `</div>`;
+        }
+        return `<button type="button" class="preset-card${c.isCand ? ' is-cand' : ''}${added ? ' added' : ''}" data-act="${act}" data-v="${esc(c.handle)}"${added ? ' disabled' : ''}${titleAttr}>${inner}</button>`;
+      }).join('');
+      addDrawer = `<div class="bm-add-box">
+        <div class="bm-preset-head">
+          <span>${L('快速关注宝藏博主', 'Quick-follow creators')}</span>
+          ${activeTrack !== 'all' ? `<button type="button" class="link-btn" data-act="bm-add-track" data-v="${esc(activeTrack)}">${L('一键加入本赛道', 'Add whole track')}</button>` : ''}
+        </div>
+        <div class="bm-preset-grid">${presetChips}</div>
+      </div>`;
+    }
+
+    const filteredBms = bms.filter((b) => activeTrack === 'all' || b.track === activeTrack);
+    let listHtml = '';
+    if (!filteredBms.length) {
+      listHtml = `<div class="empty-card">${bms.length ? L('当前分组下暂无对标账号，点上方预设或手动添加即可。', 'No creators in this track yet.') : L('从上方一键导入预设赛道，或输入任意 @handle 开始追踪对标近期爆款。', 'Pick starter creators above or add any @handle to track their recent hits.')}</div>`;
+    } else {
+      listHtml = `<div class="bm-list">${filteredBms.map((b) => {
+        const sub = b.maxViews7d > 0
+          ? L(`近7天最高 <b>${fmtCount(b.maxViews7d)}</b>`, `7d peak <b>${fmtCount(b.maxViews7d)}</b>`)
+          : (b.updatedAt ? L('近7天暂无记录', 'No 7d posts') : L('点击拉取近期爆款', 'Click to load'));
+        const tLbl = B ? B.trackLabel(b.track, LANG) : '';
+        return `<div class="bm-row" role="button" tabindex="0" data-act="bm-open" data-v="${esc(b.handle)}">
+          ${b.avatar ? `<img class="bm-ava" src="${esc(b.avatar)}" alt="">` : `<span class="bm-ava fb">${esc(b.handle.slice(0, 1).toUpperCase())}</span>`}
+          <div class="bm-rmain">
+            <div class="bm-rname"><b>${esc(b.name || b.handle)}</b>${tLbl ? `<span class="bm-tchip">${esc(tLbl)}</span>` : ''}</div>
+            <div class="bm-rhandle">@${esc(b.handle)}</div>
+          </div>
+          <div class="bm-rmetric">${sub}</div>
+          <span class="bm-go" aria-hidden="true">›</span>
+        </div>`;
+      }).join('')}</div>`;
+    }
+
+    const coolMin = limited ? Math.max(1, Math.ceil((m.rateLimitUntil - m.now) / 60000)) : 0;
+    const footBar = bms.length
+      ? `<div class="bm-foot">
+          <span class="bm-sync-st">${limited ? L(`限流冷却中（约 ${coolMin}m）`, `Rate limit (${coolMin}m)`) : (ui.bmSyncing ? esc(ui.bmSyncProgress || L('正在轮流更新…', 'Refreshing…')) : (m.benchmarks && m.benchmarks.updatedAt ? L(`${fmtAgo(m.benchmarks.updatedAt, m.now)}同步 · 自动轮转`, `Synced ${fmtAgo(m.benchmarks.updatedAt, m.now)} · Auto`) : L('自动轮转更新', 'Auto round-robin')))}</span>
+          <button type="button" class="mini-act" data-act="bm-sync-all"${ui.bmSyncing || limited ? ' disabled' : ''}>${ui.bmSyncing ? L('同步中', 'Syncing') : L('全部刷新', 'Refresh all')}</button>
+        </div>`
+      : '';
+
+    return `${topTools}${addBar}${addDrawer}${listHtml}${footBar}`;
+  }
+
+  function copilotTplIconUrl(t) {
+    const path = (t && t.iconPath) || (t && t.id ? `icons/tpl-${t.id}.png` : '');
+    if (!path) return '';
+    try {
+      if (typeof chrome !== 'undefined' && chrome.runtime && typeof chrome.runtime.getURL === 'function') {
+        return chrome.runtime.getURL(path);
+      }
+    } catch (e) { /* 非扩展环境 */ }
+    return '';
+  }
+
+  function renderCopilotParts(m, ui) {
+    const cp = ui && ui.copilot;
+    const isTimelineTrigger = Boolean(cp && cp.source && cp.source.sourceType === 'timeline');
+    if (!cp || !cp.open || ui.showSettings || (!isTimelineTrigger && ui.collapsed)) return null;
+    const src = cp.source || {};
+    const tpls = C ? C.TEMPLATES : [];
+    const activeTpl = cp.templateId || 'contrarian';
+    const activeTplObj = (C && typeof C.getTemplate === 'function')
+      ? C.getTemplate(activeTpl)
+      : tpls.find((t) => t.id === activeTpl);
+    const activeTplLabel = activeTplObj ? (LANG === 'en' ? activeTplObj.en : activeTplObj.zh) : activeTpl;
+    const drafts = Array.isArray(cp.drafts) ? cp.drafts : [];
+    const items = drafts.length ? drafts : (cp.text ? [cp.text] : []);
+    const angles = Array.isArray(cp.angles) ? cp.angles : [];
+    const draftIdx = items.length ? Math.max(0, Math.min(items.length - 1, Number(cp.draftIdx) || 0)) : 0;
+    const activeText = items.length ? String(items[draftIdx] || cp.text || '') : '';
+
+    const isPreGen = !cp.loading && !items.length && !cp.error && !cp.generatedTemplateId;
+    const normalizeIdeaFn = (C && typeof C.normalizeIdea === 'function')
+      ? C.normalizeIdea
+      : (s) => String(s || '').replace(/\r\n?/g, '\n').trim();
+    const ideaVal = String(cp.idea || '');
+    const pendingTplSwitch = Boolean(cp.generatedTemplateId && cp.generatedTemplateId !== activeTpl);
+    const pendingIdeaChange = Boolean(cp.generatedTemplateId && normalizeIdeaFn(ideaVal) !== normalizeIdeaFn(cp.generatedIdea));
+    const pendingParamsChange = pendingTplSwitch || pendingIdeaChange;
+
+    const headline = isPreGen
+      ? (src.authorHandle
+        ? L(`基于 @${src.authorHandle} 这条，选风格并给个思路：`, `Pick a style & optional angle for @${src.authorHandle}'s post:`)
+        : L('选好风格并输入创作思路，让小精灵来写：', 'Pick a style & optional angle to start drafting:'))
+      : (cp.reason
+        ? cp.reason
+        : (src.isAutoPeek
+          ? L(`刚起势 ${fmtCount(src.views)} 曝光，跟你历史爆款很搭，顺手草拟了一条：`, `Rising fast (${fmtCount(src.views)} views) & matches your past hits — drafted a take:`)
+          : L(`结合你的历史爆款风格，基于 @${src.authorHandle || ''} 这条草拟好了：`, `Drafted in your voice based on @${src.authorHandle || ''}'s post:`)));
+
+    const srcText = (C && typeof C.pickSourceText === 'function')
+      ? C.pickSourceText(src, LANG)
+      : String(src.text || '');
+    const srcPreviewHtml = isPreGen && srcText
+      ? `<div class="cp-src-preview">${esc(srcText)}</div>`
+      : '';
+
+    const tplCards = tpls.map((t) => {
+      const on = activeTpl === t.id;
+      const ic = copilotTplIconUrl(t);
+      const lb = LANG === 'en' ? t.en : t.zh;
+      const tip = LANG === 'en' ? t.descEn : t.descZh;
+      return `<button type="button" class="cp-tpl${on ? ' on' : ''}" data-act="copilot-tpl" data-v="${t.id}" aria-pressed="${on ? 'true' : 'false'}" title="${esc(tip || lb)}">${ic ? `<img class="cp-tpl-ic" src="${esc(ic)}" alt="" aria-hidden="true">` : ''}<span class="cp-tpl-lb">${esc(lb)}</span></button>`;
+    }).join('');
+    const pendingBarText = pendingTplSwitch
+      ? L(`已选「${activeTplLabel}」，点击重新生成`, `"${activeTplLabel}" selected — regenerate`)
+      : L('创作思路已更新，点击重新生成', 'Direction updated — regenerate');
+    const pendingBar = pendingParamsChange
+      ? `<div class="cp-tpl-pending" role="status">
+          <span class="cp-tpl-pending-txt">${esc(pendingBarText)}</span>
+          <button type="button" class="cp-tpl-pending-btn" data-act="copilot-tpl-regen">${L('重新生成', 'Regenerate')}</button>
+        </div>`
+      : '';
+
+    let bodyHtml;
+    if (isPreGen) {
+      bodyHtml = '';
+    } else if (cp.loading && !items.length) {
+      const loadingCopy = normalizeIdeaFn(ideaVal)
+        ? L('蓝V小精灵正在结合你的思路起草 3 个版本…', 'Drafting 3 versions around your direction…')
+        : L('蓝V小精灵正在起草 3 个不同方向…', 'Drafting 3 angles in your voice…');
+      bodyHtml = `<div class="cp-loading">
+        <div class="ld-edge-blur" aria-hidden="true"><div class="ld-edge"></div></div>
+        <div class="ld-edge ld-edge-crisp" aria-hidden="true"></div>
+        <div class="ld-copy"><span class="cp-spin" aria-hidden="true"></span><span>${loadingCopy}</span></div>
+      </div>`;
+    } else if (cp.error && !items.length) {
+      bodyHtml = `<div class="cp-err">
+        <div>${esc(cp.error)}</div>
+        <div class="cp-err-acts">
+          ${cp.needWarmup ? `<a class="chip-xs pri" href="https://x.com/i/grok" target="_blank" rel="noopener">${L('打开一次 Grok', 'Open Grok once')}</a>` : ''}
+          <button type="button" class="chip-xs" data-act="settings">${L('切到自定义 API', 'Use Custom API')}</button>
+          <button type="button" class="chip-xs" data-act="copilot-regen">${L('重试', 'Retry')}</button>
+        </div>
+      </div>`;
+    } else {
+      const cardsHtml = items.map((txt, i) => {
+        const on = i === draftIdx;
+        const angleText = String(angles[i] || '').trim();
+        const tag = angleText
+          ? L(`方向 ${i + 1} · ${angleText}`, `Angle ${i + 1} · ${angleText}`)
+          : L(`方向 ${i + 1}`, `Angle ${i + 1}`);
+        return `<div class="cp-draft-card${on ? ' on' : ''}" data-act="copilot-pick" data-v="${i}">
+          <div class="cp-dc-head">
+            <span class="cp-dc-tag">${esc(tag)}</span>
+            <span class="cp-dc-pick">${on ? L('✓ 已选中', '✓ Selected') : L('点击选中', 'Select')}</span>
+          </div>
+          <textarea class="cp-text" data-draft-idx="${i}" rows="9" placeholder="${L('可在这里直接微调草稿…', 'Edit draft before posting…')}">${esc(txt || '')}</textarea>
+        </div>`;
+      }).join('');
+      const dotsHtml = items.map((_, i) =>
+        `<button type="button" class="cp-dot${i === draftIdx ? ' on' : ''}" data-act="copilot-pick" data-v="${i}" aria-label="${esc(L(`切换到方向 ${i + 1}`, `Switch to angle ${i + 1}`))}" aria-pressed="${i === draftIdx ? 'true' : 'false'}"></button>`
+      ).join('');
+      const swipeTip = cp.loading
+        ? L(`正在生成第 ${Math.min(3, items.length + 1)}/3 个方向…`, `Drafting angle ${Math.min(3, items.length + 1)}/3…`)
+        : L(`右滑看 ${items.length} 个方向 · 点选发布`, `Swipe ${items.length} angles · Click to pick`);
+      const metaHtml = (items.length > 1 || cp.loading)
+        ? `<div class="cp-carousel-meta"><span class="cp-dots">${dotsHtml}</span><span class="cp-swipe-tip">${esc(swipeTip)}</span></div>`
+        : '';
+      bodyHtml = `<div class="cp-carousel${items.length > 1 ? ' multi' : ''}">${cardsHtml}</div>
+        ${metaHtml}
+        ${cp.fillNote ? `<div class="cp-note">${esc(cp.fillNote)}</div>` : ''}`;
+    }
+
+    const maxLen = C && C.MAX_PERSONA_LEN ? C.MAX_PERSONA_LEN : 2000;
+    const savedPersona = String((m.settings && m.settings.copilotPersona) || '').trim();
+    const personaOpen = !!(cp.personaOpen);
+    const personaVal = personaOpen && cp.personaDraft != null ? String(cp.personaDraft) : savedPersona;
+    const personaBar = `<button type="button" class="cp-persona-bar${personaOpen ? ' open' : ''}" data-act="copilot-persona-toggle" aria-expanded="${personaOpen ? 'true' : 'false'}">
+      <span class="cp-p-lbl">${L('小精灵设定', 'Spirit instructions')}</span>
+      <span class="cp-p-badge${savedPersona ? ' on' : ''}">${savedPersona ? L('已生效', 'Active') : L('默认', 'Default')}</span>
+      <span class="cp-p-act">${personaOpen ? L('收起 ▴', 'Hide ▴') : (savedPersona ? L('编辑 ▾', 'Edit ▾') : L('配置 ▾', 'Set ▾'))}</span>
+    </button>`;
+    const personaDrawer = `<div class="cp-persona-collapse${personaOpen ? ' open' : ''}" aria-hidden="${personaOpen ? 'false' : 'true'}">
+      <div class="cp-persona-collapse-inner">
+        <div class="cp-persona-panel">
+          <div class="cp-p-hint">${L('创作小精灵将严格遵循自定义的创作设定要求', 'The writing spirit strictly follows your custom style instructions')}</div>
+          <textarea class="cp-persona-inp" rows="4" maxlength="${maxLen}" placeholder="${L('写下你希望小精灵遵循的人设、口吻、篇幅或忌讳…', 'Describe your preferred persona, tone, length, or rules…')}">${esc(personaVal)}</textarea>
+          <div class="cp-p-foot">
+            <span class="cp-p-meta"><span class="cp-p-cnt">${personaVal.length}/${maxLen}</span>${personaVal || savedPersona ? `<button type="button" class="cp-mute" data-act="copilot-persona-clear">${L('清空', 'Clear')}</button>` : ''}</span>
+            <span class="cp-p-acts">
+              <button type="button" class="chip-xs" data-act="copilot-persona-save">${L('仅保存', 'Save')}</button>
+              <button type="button" class="chip-xs pri" data-act="copilot-persona-apply"${cp.loading ? ' disabled' : ''}>${L('保存并重写', 'Save & rewrite')}</button>
+            </span>
+          </div>
+        </div>
+      </div>
+    </div>`;
+
+    const maxIdeaLen = C && C.MAX_IDEA_LEN ? C.MAX_IDEA_LEN : 500;
+    const ideaHtml = `<div class="cp-idea-box">
+      <div class="cp-idea-head">
+        <span class="cp-idea-lbl">${L('创作思路方向', 'Your direction')}</span>
+        <span class="cp-idea-opt">${L('选填', 'Optional')}</span>
+        <button type="button" class="cp-mute cp-idea-clr" data-act="copilot-idea-clear"${ideaVal.trim() ? '' : ' style="display:none"'}>${L('清空', 'Clear')}</button>
+      </div>
+      <textarea class="cp-idea-inp" rows="${isPreGen ? 3 : 2}" maxlength="${maxIdeaLen}" placeholder="${L('写一句你想表达的观点、经历或切入角度；留空则按默认直接生成 3 个版本…', 'Share your take, story, or angle; leave blank to auto-draft 3 angles…')}">${esc(ideaVal)}</textarea>
+    </div>`;
+
+    const headHtml = `<div class="cp-top">
+        <span class="cp-why">${esc(headline)}</span>
+        <button type="button" class="cp-x" data-act="copilot-close" title="${L('关闭', 'Close')}" aria-label="${L('关闭', 'Close')}">✕</button>
+      </div>
+      ${srcPreviewHtml}
+      <div class="cp-tpl-row" role="group" aria-label="${esc(L('选择写作风格', 'Choose writing style'))}">${tplCards}</div>
+      ${pendingBar}`;
+    const personaHtml = `${personaBar}${personaDrawer}`;
+    const footRightHtml = isPreGen
+      ? `<button type="button" class="cp-btn pri" data-act="copilot-start">${L('✨ 开始写稿', '✨ Start drafting')}</button>`
+      : `${pendingParamsChange
+        ? `<button type="button" class="cp-btn sec" data-act="copilot-tpl-regen">${L('重新生成', 'Regenerate')}</button>`
+        : `<button type="button" class="cp-btn sec" data-act="copilot-regen"${cp.loading ? ' disabled' : ''}>${L('换个角度', 'New angle')}</button>`}
+          <button type="button" class="cp-btn pri" data-act="copilot-fill"${!activeText || cp.loading ? ' disabled' : ''}>${ICONS.xLogo}<span>${L('发布到 X', 'Post to X')}</span></button>`;
+    const mainHtml = `${bodyHtml}<div class="cp-foot">
+        <div class="cp-foot-left">
+          <button type="button" class="cp-mute" data-act="copilot-mute">${L('今日免打扰', 'Mute today')}</button>
+        </div>
+        <div class="cp-foot-right">
+          ${footRightHtml}
+        </div>
+      </div>`;
+    return { headHtml, ideaHtml, personaHtml, mainHtml };
+  }
+
+  function renderCopilotBubble(m, ui) {
+    const parts = renderCopilotParts(m, ui);
+    if (!parts) return '';
+    return `<div class="cp-bubble" role="dialog" aria-label="${L('蓝V小精灵草稿建议', 'XGuru draft suggestion')}" data-stop="1">
+      <div class="cp-mascot" aria-hidden="true">${MASCOT_CLOUD_SVG}</div>
+      <div class="cp-slot-head">${parts.headHtml}</div>
+      <div class="cp-slot-idea">${parts.ideaHtml}</div>
+      <div class="cp-slot-persona">${parts.personaHtml}</div>
+      <div class="cp-slot-main">${parts.mainHtml}</div>
     </div>`;
   }
 
@@ -1128,7 +1842,7 @@
     if (m.lang) setLang(m.lang);
     const logo = logoHtml();
     if (ui.celebrateModal && !ui.showSettings) {
-      return renderCelebrateModal(m, logo);
+      return renderCelebrateModal(m, logo, ui);
     }
     if (ui.onboardModal && !ui.showSettings) {
       return renderOnboardingModal(m, logo);
@@ -1148,9 +1862,17 @@
       : '';
     let body;
     let showTop = !ui.showSettings;
+    const panelTab = (m.settings && m.settings.panelTab) || 'me';
+    const showTabs = !ui.showSettings && !m.analyticsLocked;
     if (ui.showSettings) body = renderSettings(m, ui);
     else if (m.analyticsLocked) {
       body = renderPremiumLocked(m);
+      showTop = false;
+    } else if (panelTab === 'radar') {
+      body = renderRadarTab(m, ui);
+      showTop = false;
+    } else if (panelTab === 'benchmarks') {
+      body = renderBenchmarksTab(m, ui);
       showTop = false;
     } else if (m.isEnrolled && m.earnings) body = renderEarnings(m, ui) + step2Compact;
     else if (m.showThresholdProgress && (m.hasOverview || m.progress.impressions.source === 'page')) {
@@ -1172,11 +1894,13 @@
     }
     const top = showTop ? `<div class="sep"></div>${renderTop(m)}` : '';
     const acctBar = !ui.showSettings && !m.analyticsLocked ? renderAccountBar(m) : '';
+    const tabsBar = showTabs ? renderPanelTabs(m) : '';
     const foot = renderFoot(m, ui);
     const hasAnyData = !!(m.hasOverview || m.hasOcr || m.hasPosts);
-    const skel = ui.syncing && !ui.showSettings && !hasAnyData ? renderSkeleton() : '';
+    const skel = ui.syncing && !ui.showSettings && !hasAnyData && panelTab === 'me' ? renderSkeleton() : '';
     const whoText = m.displayName || ('@' + m.handle);
     const whoTitle = m.displayName ? `${m.displayName} (@${m.handle})` : `@${m.handle}`;
+    const copilotHtml = ui.copilotInPortal ? '' : renderCopilotBubble(m, ui);
     return `<div class="card${ui.syncing ? ' is-syncing' : ''}">
       <div class="head" data-drag="1">
         <div class="head-id">
@@ -1194,12 +1918,13 @@
         </span>
       </div>
       ${acctBar}
+      ${tabsBar}
       <div class="body-wrap">
         <div class="content">${body}${top}</div>
         ${skel}
       </div>
       ${ui.showSettings ? '' : foot}
-    </div>`;
+    </div>${copilotHtml}`;
   }
 
   function niceMax(v) {
@@ -1681,7 +2406,7 @@
     return { right, bottom };
   }
 
-  const api = { buildModel, render, renderExposureModal, renderExposureModalInner, clampFloatingPos, fmtCount, fmtMoney, fmtDay, fmtAgo, esc, LINKS, STORE_ID, reviewUrl, resolveLang, setLang, L, brandName };
+  const api = { MASCOT_MINI_SVG, buildModel, render, renderCopilotBubble, renderCopilotParts, renderExposureModal, renderExposureModalInner, clampFloatingPos, fmtCount, fmtMoney, fmtDay, fmtAgo, esc, LINKS, STORE_ID, reviewUrl, resolveLang, setLang, L, brandName };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.XP = Object.assign(root.XP || {}, { view: api });
 })(typeof globalThis !== 'undefined' ? globalThis : this);

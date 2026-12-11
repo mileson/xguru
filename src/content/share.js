@@ -1908,6 +1908,29 @@
     editor.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
   }
 
+  async function fillComposerText(text, opts) {
+    const clean = String(text || '').trim();
+    if (!clean) return { ok: false };
+    const o = opts || {};
+    const editor = await openComposer();
+    if (editor) {
+      const head = clean.split('\n')[0].slice(0, 8);
+      if (!(editor.textContent || '').includes(head)) {
+        insertText(editor, clean);
+        if (!(await waitFor(() => (editor.textContent || '').includes(head), 1500))) {
+          editor.focus();
+          document.execCommand('insertText', false, clean);
+        }
+      }
+      if ((editor.textContent || '').includes(head)) return { ok: true };
+    }
+    const intentUrl = o.quoteUrl
+      ? `https://x.com/intent/post?text=${encodeURIComponent(clean)}&url=${encodeURIComponent(o.quoteUrl)}`
+      : `https://x.com/intent/post?text=${encodeURIComponent(clean)}`;
+    window.open(intentUrl, '_blank', 'noopener');
+    return { ok: false, intent: true };
+  }
+
   async function postToX(blob, text) {
     const file = new File([blob], `bluev-card-${Date.now()}.png`, { type: 'image/png' });
     const editor = await openComposer();
@@ -2421,7 +2444,7 @@ button.b.pri.loading { opacity: .88; cursor: progress; }
     });
   }
 
-  const api = { open, postTemplates, orderTemplates, postText, collect, collectExposure, posterMetrics, draw, storeUrl };
+  const api = { open, fillComposerText, startLoadingWaves, postTemplates, orderTemplates, postText, collect, collectExposure, posterMetrics, draw, storeUrl };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.XP = Object.assign(root.XP || {}, { share: api });
 })(typeof globalThis !== 'undefined' ? globalThis : this);

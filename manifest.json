@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "__MSG_extName__",
   "short_name": "__MSG_extShortName__",
-  "version": "0.1.10",
+  "version": "0.1.11",
   "description": "__MSG_extDescription__",
   "icons": {
     "16": "icons/icon16.png",
@@ -27,6 +27,17 @@
     "https://x.com/*",
     "https://twitter.com/*"
   ],
+  "optional_host_permissions": [
+    "https://api.openai.com/*",
+    "https://api.deepseek.com/*",
+    "https://openrouter.ai/*",
+    "https://api.moonshot.ai/*",
+    "https://api.moonshot.cn/*",
+    "https://dashscope.aliyuncs.com/*",
+    "https://api.siliconflow.cn/*",
+    "http://localhost/*",
+    "http://127.0.0.1/*"
+  ],
   "web_accessible_resources": [
     {
       "resources": [
@@ -40,7 +51,11 @@
         "icons/mood-omg.png",
         "icons/mood-mindblown.png",
         "icons/mood-speechless.png",
-        "icons/mood-hype.png"
+        "icons/mood-hype.png",
+        "icons/tpl-contrarian.png",
+        "icons/tpl-checklist.png",
+        "icons/tpl-quote.png",
+        "icons/tpl-story.png"
       ],
       "matches": [
         "https://x.com/*",
@@ -55,7 +70,9 @@
         "https://twitter.com/*"
       ],
       "js": [
-        "src/page/net-tap.js"
+        "src/page/xct-signer.js",
+        "src/page/net-tap.js",
+        "src/page/grok-client.js"
       ],
       "run_at": "document_start",
       "world": "MAIN"
@@ -68,6 +85,9 @@
       "js": [
         "src/core/parse.js",
         "src/core/estimate.js",
+        "src/core/radar.js",
+        "src/core/benchmarks.js",
+        "src/core/copilot.js",
         "src/core/store.js",
         "src/core/log.js",
         "src/content/styles.js",

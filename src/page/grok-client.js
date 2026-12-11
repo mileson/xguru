@@ -1,0 +1,227 @@
+/*
+ * 运行在页面主环境（MAIN world）：
+ * 复用当前 X 登录态调用内置 Grok 接口（临时对话模式，不留聊天记录），
+ * 以流式 NDJSON 返回候选草稿给插件隔离环境。
+ */
+(() => {
+  'use strict';
+  if (window.__xguruGrokClient) return;
+  window.__xguruGrokClient = true;
+
+  const ENDPOINT = 'https://grok.x.com/2/grok/add_response.json';
+  const ENDPOINT_PATH = '/2/grok/add_response.json';
+  const DEFAULT_BEARER = 'Bearer AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs%3D1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA';
+  const GROK_REQ = 'xguru:grok-req';
+  const GROK_PROGRESS = 'xguru:grok-progress';
+  const GROK_DONE = 'xguru:grok-done';
+
+  function readCookie(name) {
+    const escaped = String(name).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const m = (document.cookie || '').match(new RegExp(`(?:^|;\\s*)${escaped}=([^;]+)`));
+    return m ? decodeURIComponent(m[1]) : '';
+  }
+
+  function makeConversationId() {
+    try {
+      const epoch = 1288834974657n;
+      const ms = BigInt(Date.now()) - epoch;
+      const rand = BigInt(Math.floor(Math.random() * 4194304));
+      return String((ms << 22n) + rand);
+    } catch (e) {
+      return `${Date.now()}${String(Math.floor(Math.random() * 1000000)).padStart(6, '0')}`;
+    }
+  }
+
+  function buildBody(prompt, temporaryChat) {
+    return JSON.stringify({
+      responses: [{ message: String(prompt || ''), sender: 1, promptSource: '', fileAttachments: [] }],
+      systemPromptName: '',
+      grokModelOptionId: 'grok-3-latest',
+      modelMode: 'MODEL_MODE_FAST',
+      conversationId: makeConversationId(),
+      returnSearchResults: false,
+      returnCitations: false,
+      promptMetadata: { promptSource: 'NATURAL', action: 'INPUT' },
+      imageGenerationCount: 0,
+      requestFeatures: { eagerTweets: false, serverHistory: false },
+      enableSideBySide: true,
+      toolOverrides: {},
+      modelConfigOverride: {},
+      isTemporaryChat: temporaryChat !== false,
+    });
+  }
+
+  function extractFinalText(raw) {
+    const chunks = [];
+    const lines = String(raw || '').split(/\r?\n/);
+    for (const line of lines) {
+      const t = line.trim();
+      if (!t || !(t.startsWith('{') || t.startsWith('['))) continue;
+      try {
+        const obj = JSON.parse(t);
+        const r = obj.result || obj;
+        if (r && r.sender === 'ASSISTANT' && r.messageTag === 'final' && typeof r.message === 'string') {
+          chunks.push(r.message);
+        }
+      } catch (e) { /* 忽略非 JSON 行 */ }
+    }
+    return chunks.join('');
+  }
+
+  async function buildHeaders(useCaptured) {
+    const ct0 = readCookie('ct0');
+    if (!ct0) throw new Error('未检测到 X 登录会话，请刷新 X 后重试。');
+
+    let txId = null;
+    if (useCaptured) {
+      txId = window.__xguruCapturedGrokTxId || null;
+      if (!txId) throw new Error('no_captured_txid');
+    } else if (window.__xguruXct && typeof window.__xguruXct.generateTxId === 'function') {
+      txId = await window.__xguruXct.generateTxId('POST', ENDPOINT_PATH);
+    } else {
+      throw new Error('Grok 签名模块未就绪，请刷新 X 页面后重试。');
+    }
+
+    const auth = (typeof window.__xguruGetAuth === 'function' && window.__xguruGetAuth()) || DEFAULT_BEARER;
+    return {
+      authorization: auth,
+      'content-type': 'text/plain;charset=UTF-8',
+      accept: '*/*',
+      'x-csrf-token': ct0,
+      'x-twitter-active-user': 'yes',
+      'x-twitter-auth-type': 'OAuth2Session',
+      'x-twitter-client-language': (navigator.language || 'en').toLowerCase(),
+      'x-xai-request-id': crypto.randomUUID ? crypto.randomUUID() : String(Date.now()),
+      'x-client-transaction-id': txId,
+    };
+  }
+
+  async function sendGrok(body, useCaptured) {
+    const headers = await buildHeaders(useCaptured);
+    const rawFetch = window.__xguruOrigFetch || window.fetch;
+    return rawFetch.call(window, ENDPOINT, {
+      method: 'POST',
+      headers,
+      body,
+      credentials: 'include',
+    });
+  }
+
+  async function readStream(res, onProgress) {
+    if (!res.body || !res.body.getReader) {
+      return extractFinalText(await res.text());
+    }
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let pending = '';
+    let finalText = '';
+    let lastEmitLen = 0;
+
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      pending += decoder.decode(value, { stream: true });
+      const nl = pending.lastIndexOf('\n');
+      if (nl < 0) continue;
+      const ready = pending.slice(0, nl);
+      pending = pending.slice(nl + 1);
+      const delta = extractFinalText(ready);
+      if (!delta) continue;
+      finalText += delta;
+      if (typeof onProgress === 'function' && finalText.length - lastEmitLen >= 16) {
+        lastEmitLen = finalText.length;
+        onProgress(finalText);
+      }
+    }
+    if (pending.trim()) {
+      const tail = extractFinalText(pending);
+      if (tail) finalText += tail;
+    }
+    return finalText;
+  }
+
+  async function runGrok(id, prompt, temporaryChat) {
+    const body = buildBody(prompt, temporaryChat);
+    let res = null;
+    let lastErr = null;
+    let usedCaptured = false;
+
+    if (window.__xguruCapturedGrokTxId) {
+      try {
+        res = await sendGrok(body, true);
+        usedCaptured = true;
+        if (res.status === 404) {
+          try { if (res.body && res.body.cancel) res.body.cancel(); } catch (e) {}
+          window.__xguruCapturedGrokTxId = null;
+          res = null;
+          usedCaptured = false;
+        }
+      } catch (e) {
+        lastErr = e;
+        res = null;
+      }
+    }
+
+    if (!res) {
+      try {
+        res = await sendGrok(body, false);
+        if (res.status === 404) {
+          try { if (res.body && res.body.cancel) res.body.cancel(); } catch (e) {}
+          if (window.__xguruXct && window.__xguruXct.reset) window.__xguruXct.reset();
+          res = await sendGrok(body, false);
+        }
+      } catch (e) {
+        lastErr = e;
+        res = null;
+      }
+    }
+
+    if ((!res || res.status === 404) && !usedCaptured && window.__xguruCapturedGrokTxId) {
+      try {
+        if (res && res.body && res.body.cancel) res.body.cancel();
+        res = await sendGrok(body, true);
+      } catch (e) {
+        lastErr = e;
+      }
+    }
+
+    if (!res) {
+      throw lastErr || new Error('Grok 请求未能发送，请刷新 X 后重试。');
+    }
+    if (!res.ok) {
+      const status = res.status;
+      try { if (res.body && res.body.cancel) res.body.cancel(); } catch (e) {}
+      if (status === 404) {
+        const err = new Error('Grok 签名暂未通过，可打开一次 x.com/i/grok 发一句话，或切到自定义 API。');
+        err.needWarmup = true;
+        throw err;
+      }
+      if (status === 429) {
+        throw new Error('当前账号 Grok 额度已触发限流，请稍后再试或切换自定义 API。');
+      }
+      throw new Error(`Grok 请求失败（${status}），请稍后重试。`);
+    }
+
+    const text = await readStream(res, (partial) => {
+      window.postMessage({ source: GROK_PROGRESS, id, text: partial }, location.origin);
+    });
+    return text;
+  }
+
+  window.addEventListener('message', async (ev) => {
+    if (ev.source !== window || !ev.data || ev.data.source !== GROK_REQ) return;
+    const { id, prompt, temporaryChat } = ev.data;
+    try {
+      const text = await runGrok(id, prompt, temporaryChat);
+      window.postMessage({ source: GROK_DONE, id, ok: true, text }, location.origin);
+    } catch (e) {
+      window.postMessage({
+        source: GROK_DONE,
+        id,
+        ok: false,
+        error: (e && e.message) || 'Grok 生成失败',
+        needWarmup: !!(e && e.needWarmup),
+      }, location.origin);
+    }
+  });
+})();

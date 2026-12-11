@@ -43,6 +43,58 @@
   const SYNC_DONE = 'xguru:sync-done';
   const FETCH_ARTICLES_REQ = 'xguru:fetch-articles';
   const FETCH_ARTICLES_DONE = 'xguru:fetch-articles-done';
+  const TIMELINE_CAPTURE_MSG = 'xguru:timeline-capture';
+  const RADAR_SYNC_REQ = 'xguru:radar-sync-req';
+  const RADAR_SYNC_DONE = 'xguru:radar-sync-done';
+  const BM_FETCH_REQ = 'xguru:bm-fetch-req';
+  const BM_FETCH_DONE = 'xguru:bm-fetch-done';
+  const GROK_ADD_RE = /\/2\/grok\/add_response\.json(?:\?|$)/;
+  const DEFAULT_BEARER = 'Bearer AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs%3D1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA';
+  const TIMELINE_OP_CANONICAL = {
+    hometimeline: 'HomeTimeline',
+    homelatesttimeline: 'HomeLatestTimeline',
+    listlatesttweetstimeline: 'ListLatestTweetsTimeline',
+    searchtimeline: 'SearchTimeline',
+    explorepage: 'ExplorePage',
+    usertweets: 'UserTweets',
+    useroriginalstimeline: 'UserOriginalsTimeline',
+    userbyscreenname: 'UserByScreenName',
+  };
+  const SAVE_TIMELINE_TPL_OPS = new Set(['HomeTimeline', 'HomeLatestTimeline', 'UserTweets', 'UserOriginalsTimeline', 'UserByScreenName']);
+  const DEFAULT_GQL_FEATURES = {
+    rweb_tipjar_consumption_enabled: true,
+    responsive_web_graphql_exclude_directive_enabled: true,
+    verified_phone_label_enabled: false,
+    creator_subscriptions_tweet_preview_api_enabled: true,
+    responsive_web_graphql_timeline_navigation_enabled: true,
+    responsive_web_graphql_skip_user_profile_image_extensions_enabled: false,
+    communities_web_enable_tweet_community_results_fetch: true,
+    c9s_tweet_anatomy_moderator_badge_enabled: true,
+    articles_preview_enabled: true,
+    responsive_web_edit_tweet_api_enabled: true,
+    graphql_is_translatable_rweb_tweet_is_translatable_enabled: true,
+    responsive_web_grok_show_grok_translated_post: true,
+    view_counts_everywhere_api_enabled: true,
+    longform_notetweets_consumption_enabled: true,
+    responsive_web_twitter_article_tweet_consumption_enabled: true,
+    tweet_awards_web_tipping_enabled: false,
+    creator_subscriptions_quote_tweet_preview_enabled: false,
+    freedom_of_speech_not_reach_fetch_enabled: true,
+    standardized_nudges_misinfo: true,
+    tweet_with_visibility_results_prefer_gql_limited_actions_policy_enabled: true,
+    rweb_video_timestamps_enabled: true,
+    longform_notetweets_rich_text_read_enabled: true,
+    longform_notetweets_inline_media_enabled: true,
+    responsive_web_enhance_cards_enabled: false,
+    hidden_profile_subscriptions_enabled: true,
+    subscriptions_verification_info_is_identity_verified_enabled: true,
+    subscriptions_verification_info_verified_since_enabled: true,
+    highlights_tweets_tab_ui_enabled: true,
+    responsive_web_twitter_article_notes_tab_enabled: true,
+    subscriptions_feature_can_gift_premium: true,
+    profile_label_improvements_pcf_label_in_post_enabled: true,
+    rweb_video_screen_enabled: false,
+  };
   const KEEP_HEADERS = new Set([
     'authorization',
     'content-type',
@@ -73,6 +125,73 @@
     const m = GQL_PATH_RE.exec(u.pathname);
     if (!m) return null;
     return { opName: m[1], host: u.hostname.toLowerCase() };
+  }
+
+  function matchTimelineOp(url) {
+    const gql = extractGqlInfo(url);
+    if (!gql) return null;
+    return TIMELINE_OP_CANONICAL[gql.opName.toLowerCase()] || null;
+  }
+
+  function readHeaderValue(raw, targetName) {
+    if (!raw) return null;
+    const lkTarget = targetName.toLowerCase();
+    if (typeof Headers !== 'undefined' && raw instanceof Headers) return raw.get(targetName);
+    if (Array.isArray(raw)) {
+      for (const pair of raw) {
+        if (Array.isArray(pair) && pair.length >= 2 && String(pair[0]).toLowerCase() === lkTarget) return String(pair[1]);
+      }
+      return null;
+    }
+    if (typeof raw === 'object') {
+      for (const k of Object.keys(raw)) {
+        if (k.toLowerCase() === lkTarget && raw[k]) return String(raw[k]);
+      }
+    }
+    return null;
+  }
+
+  function captureGrokTxHeader(url, rawHeaders) {
+    if (!url || !GROK_ADD_RE.test(String(url))) return;
+    const tx = readHeaderValue(rawHeaders, 'x-client-transaction-id');
+    if (typeof tx === 'string' && tx.length > 16) {
+      window.__xguruCapturedGrokTxId = tx;
+    }
+  }
+
+  function parseUserByScreenName(rawText) {
+    try {
+      const json = JSON.parse(rawText);
+      const res = json && json.data && json.data.user && json.data.user.result;
+      if (!res || res.__typename === 'UserUnavailable') return null;
+      const legacy = res.legacy || {};
+      const core = res.core || {};
+      const avatar = (res.avatar && (res.avatar.image_url || res.avatar.imageUrl)) ||
+        legacy.profile_image_url_https || legacy.profile_image_url || '';
+      return {
+        userId: String(res.rest_id || res.id || ''),
+        handle: String(legacy.screen_name || core.screen_name || '').trim(),
+        name: String(legacy.name || core.name || '').trim(),
+        avatar: typeof avatar === 'string' && avatar.startsWith('http') ? avatar : '',
+        followers: Number(legacy.followers_count) || 0,
+      };
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function forwardTimeline(url, body, tpl, op, rateRemaining, rateReset, fromReplay) {
+    if (!op || !body) return;
+    postCapture({
+      source: TIMELINE_CAPTURE_MSG,
+      op,
+      url: String(url),
+      body,
+      tpl: SAVE_TIMELINE_TPL_OPS.has(op) ? (tpl || null) : null,
+      rateRemaining: rateRemaining != null ? Number(rateRemaining) : null,
+      rateReset: rateReset != null ? Number(rateReset) : null,
+      fromReplay: !!fromReplay,
+    });
   }
 
   function matchOp(url) {
@@ -268,6 +387,8 @@
   }
 
   const origFetch = window.fetch;
+  window.__xguruOrigFetch = origFetch;
+  window.__xguruGetAuth = () => lastAuth;
   window.fetch = function (input, init) {
     const p = origFetch.apply(this, arguments);
     try {
@@ -275,8 +396,13 @@
       if (isReq) captureAuthFromHeaders(input.headers);
       if (init && init.headers) captureAuthFromHeaders(init.headers);
       const url = typeof input === 'string' ? input : input && input.url;
+      if (url) {
+        if (isReq) captureGrokTxHeader(String(url), input.headers);
+        if (init && init.headers) captureGrokTxHeader(String(url), init.headers);
+      }
       const method = ((init && init.method) || (isReq && input.method) || 'GET').toUpperCase();
       const op = url ? matchOp(String(url)) : null;
+      const tlOp = !op && url ? matchTimelineOp(String(url)) : null;
       if (op) {
         const headers = Object.assign(
           {},
@@ -290,6 +416,20 @@
         } else {
           p.then((res) => res.clone().text().then((t) => forward(url, t, tpl, op, 'text'))).catch(() => {});
         }
+      } else if (tlOp) {
+        const headers = Object.assign(
+          {},
+          isReq ? pickHeaders(input.headers) : {},
+          init && init.headers ? pickHeaders(init.headers) : {}
+        );
+        const body = init && typeof init.body === 'string' ? init.body : null;
+        const tpl = SAVE_TIMELINE_TPL_OPS.has(tlOp) ? { url: String(url), method, headers, body } : null;
+        p.then((res) => {
+          if (!res || !res.ok) return;
+          const rem = res.headers && res.headers.get ? res.headers.get('x-rate-limit-remaining') : null;
+          const rst = res.headers && res.headers.get ? res.headers.get('x-rate-limit-reset') : null;
+          return res.clone().text().then((t) => forwardTimeline(url, t, tpl, tlOp, rem, rst, false));
+        }).catch(() => {});
       } else if (url) {
         reportUnmatchedGql(String(url), method);
       }
@@ -308,6 +448,7 @@
       const sUrl = url ? String(url) : '';
       const mUpper = String(method || 'GET').toUpperCase();
       const op = sUrl ? matchOp(sUrl) : null;
+      const tlOp = !op && sUrl ? matchTimelineOp(sUrl) : null;
       if (op) {
         this.__xguru = { op, url: sUrl, method: mUpper, headers: {}, body: null };
         this.addEventListener('load', () => {
@@ -324,8 +465,20 @@
             /* 忽略 */
           }
         });
+      } else if (tlOp) {
+        this.__xguru = { op: tlOp, isTimeline: true, url: sUrl, method: mUpper, headers: {}, body: null };
+        this.addEventListener('load', () => {
+          try {
+            if (this.status < 200 || this.status >= 300) return;
+            const tpl = SAVE_TIMELINE_TPL_OPS.has(tlOp) ? { url: sUrl, method: mUpper, headers: this.__xguru.headers, body: this.__xguru.body } : null;
+            const rem = this.getResponseHeader && this.getResponseHeader('x-rate-limit-remaining');
+            const rst = this.getResponseHeader && this.getResponseHeader('x-rate-limit-reset');
+            if (this.responseType === '' || this.responseType === 'text') forwardTimeline(sUrl, this.responseText, tpl, tlOp, rem, rst, false);
+            else if (this.responseType === 'json') forwardTimeline(sUrl, JSON.stringify(this.response), tpl, tlOp, rem, rst, false);
+          } catch (e) { /* 忽略 */ }
+        });
       } else {
-        this.__xguru = null;
+        this.__xguru = GROK_ADD_RE.test(sUrl) ? { grokUrl: sUrl, headers: {} } : null;
         if (sUrl) reportUnmatchedGql(sUrl, mUpper);
       }
     } catch (e) {
@@ -339,6 +492,9 @@
       if (name) {
         const lk = String(name).toLowerCase();
         if (lk === 'authorization' && value) lastAuth = String(value);
+        if (lk === 'x-client-transaction-id' && this.__xguru && this.__xguru.grokUrl && String(value || '').length > 16) {
+          window.__xguruCapturedGrokTxId = String(value);
+        }
         if (this.__xguru && KEEP_HEADERS.has(lk)) this.__xguru.headers[lk] = String(value);
       }
     } catch (e) {
@@ -438,12 +594,261 @@
     }
   }, 2000);
 
+  function ensureGrokTranslationFeatures(u) {
+    if (!u || !u.searchParams) return;
+    const raw = u.searchParams.get('features');
+    if (!raw) return;
+    try {
+      const feats = JSON.parse(raw);
+      if (feats && typeof feats === 'object' && !Array.isArray(feats)) {
+        feats.responsive_web_grok_show_grok_translated_post = true;
+        feats.graphql_is_translatable_rweb_tweet_is_translatable_enabled = true;
+        u.searchParams.set('features', JSON.stringify(feats));
+      }
+    } catch (e) { /* 保留原 features */ }
+  }
+
+  async function buildGqlRequestUrl(opName, variables, savedTpl) {
+    const varsJson = JSON.stringify(variables || {});
+    if (savedTpl && savedTpl.url && parseXUrl(savedTpl.url)) {
+      const u = parseXUrl(savedTpl.url);
+      if (u) {
+        u.searchParams.set('variables', varsJson);
+        ensureGrokTranslationFeatures(u);
+        return { url: u.toString(), headers: pickHeaders(savedTpl.headers) };
+      }
+    }
+    const opMeta = findResourceOp(opName) || findWebpackOp(opName);
+    if (!opMeta || !opMeta.queryId) return null;
+    const features = Object.assign({}, DEFAULT_GQL_FEATURES);
+    const featureKeys = (opMeta.metadata && opMeta.metadata.featureSwitches) || [];
+    for (const k of featureKeys) {
+      if (!Object.prototype.hasOwnProperty.call(features, k)) features[k] = true;
+    }
+    const fieldToggles = {};
+    const toggleKeys = (opMeta.metadata && opMeta.metadata.fieldToggles) || [];
+    for (const k of toggleKeys) fieldToggles[k] = false;
+    const q = new URLSearchParams({
+      variables: varsJson,
+      features: JSON.stringify(features),
+    });
+    if (Object.keys(fieldToggles).length) q.set('fieldToggles', JSON.stringify(fieldToggles));
+    const prefix = (opMeta.origin || location.origin) + (opMeta.prefix || '/i/api/graphql');
+    return { url: `${prefix}/${opMeta.queryId}/${opName}?${q}`, headers: {} };
+  }
+
+  function xhrRequest(url, method, headers, body) {
+    return new Promise((resolve, reject) => {
+      try {
+        const xhr = new XMLHttpRequest();
+        origOpen.call(xhr, method, url, true);
+        xhr.withCredentials = true;
+        xhr.timeout = 18000;
+        for (const k of Object.keys(headers || {})) {
+          if (headers[k] != null) origSetHeader.call(xhr, k, String(headers[k]));
+        }
+        xhr.addEventListener('load', () => {
+          resolve({
+            ok: xhr.status >= 200 && xhr.status < 300,
+            status: xhr.status,
+            text: typeof xhr.responseText === 'string' ? xhr.responseText : '',
+            rateRemaining: xhr.getResponseHeader('x-rate-limit-remaining'),
+            rateReset: xhr.getResponseHeader('x-rate-limit-reset'),
+          });
+        });
+        xhr.addEventListener('error', () => reject(new Error('network_error')));
+        xhr.addEventListener('timeout', () => reject(new Error('timeout')));
+        origSend.call(xhr, body && method !== 'GET' && method !== 'HEAD' ? body : null);
+      } catch (e) {
+        reject(e);
+      }
+    });
+  }
+
+  function readLangCookie() {
+    try {
+      const ck = typeof document !== 'undefined' && typeof document.cookie === 'string' ? document.cookie : '';
+      const m = ck.match(/(?:^|;\s*)lang=([^;]+)/);
+      return m && m[1] ? decodeURIComponent(m[1].trim()) : '';
+    } catch (e) {
+      return '';
+    }
+  }
+
+  function resolveClientLang(targetLang) {
+    const t = String(targetLang || '').trim().toLowerCase();
+    if (t === 'zh' || t === 'zh-cn') return 'zh-cn';
+    if (t === 'en') return 'en';
+    const docLang = typeof document !== 'undefined' && document.documentElement && document.documentElement.lang
+      ? String(document.documentElement.lang).trim()
+      : '';
+    if (docLang) return /^zh/i.test(docLang) ? 'zh-cn' : docLang;
+    const ckLang = readLangCookie();
+    if (ckLang) return /^zh/i.test(ckLang) ? 'zh-cn' : ckLang;
+    const nav = typeof navigator !== 'undefined' && navigator.language ? String(navigator.language).trim() : '';
+    return nav || 'zh-cn';
+  }
+
+  async function callXJson(reqSpec, methodOverride, bodyOverride, targetLang) {
+    const ct0 = readCt0();
+    const useAuth = (reqSpec.headers && reqSpec.headers.authorization) || lastAuth || DEFAULT_BEARER;
+    if (!ct0) return { ok: false, status: 401, error: 'no_ct0' };
+    const u = parseXUrl(reqSpec.url);
+    if (!u) return { ok: false, status: 0, error: 'bad_url' };
+    const method = (methodOverride || reqSpec.method || 'GET').toUpperCase();
+    const headers = Object.assign({}, pickHeaders(reqSpec.headers), {
+      authorization: useAuth,
+      'x-csrf-token': ct0,
+      'x-twitter-active-user': 'yes',
+      'x-twitter-auth-type': 'OAuth2Session',
+      'x-twitter-client-language': resolveClientLang(targetLang),
+    });
+    if (window.__xguruXct && typeof window.__xguruXct.generateTxId === 'function') {
+      try {
+        headers['x-client-transaction-id'] = await window.__xguruXct.generateTxId(method, u.pathname);
+      } catch (e) { /* 忽略签名降级 */ }
+    }
+    const body = bodyOverride !== undefined ? bodyOverride : reqSpec.body;
+    return xhrRequest(reqSpec.url, method, headers, body);
+  }
+
   /* 接收插件的同源只读同步指令与文章标题回填请求 */
   window.addEventListener('message', async (ev) => {
     if (ev.source !== window || !ev.data) return;
     if (ev.data.source === READY_MSG) {
       mainReady = true;
       flushEarlyQueue();
+      return;
+    }
+    if (ev.data.source === RADAR_SYNC_REQ) {
+      const { id, tpl, op, targetLang } = ev.data;
+      const reply = (payload) => window.postMessage(Object.assign({ source: RADAR_SYNC_DONE, id }, payload), location.origin);
+      try {
+        const useOp = op || 'HomeTimeline';
+        let reqSpec = tpl && tpl.url && parseXUrl(tpl.url) ? Object.assign({}, tpl) : null;
+        if (reqSpec) {
+          const ru = parseXUrl(reqSpec.url);
+          if (ru) {
+            ensureGrokTranslationFeatures(ru);
+            reqSpec.url = ru.toString();
+          }
+        }
+        if (!reqSpec) {
+          reqSpec = await buildGqlRequestUrl(useOp, {
+            count: 20,
+            includePromotedContent: true,
+            latestControlAvailable: true,
+            requestContext: 'launch',
+            withCommunity: true,
+          }, null);
+        }
+        if (!reqSpec) {
+          reply({ ok: false, status: 0, reason: 'no_template' });
+          return;
+        }
+        const res = await callXJson(reqSpec, undefined, undefined, targetLang);
+        if (res.ok && res.text) {
+          forwardTimeline(reqSpec.url, res.text, reqSpec, useOp, res.rateRemaining, res.rateReset, true);
+        }
+        reply({
+          ok: res.ok,
+          status: res.status,
+          rateRemaining: res.rateRemaining != null ? Number(res.rateRemaining) : null,
+          rateReset: res.rateReset != null ? Number(res.rateReset) : null,
+        });
+      } catch (e) {
+        reply({ ok: false, status: 0, reason: 'network_error' });
+      }
+      return;
+    }
+    if (ev.data.source === BM_FETCH_REQ) {
+      const { id, handle, userId: initUserId, templates, targetLang } = ev.data;
+      const reply = (payload) => window.postMessage(Object.assign({ source: BM_FETCH_DONE, id, handle }, payload), location.origin);
+      try {
+        let userId = initUserId ? String(initUserId) : '';
+        let profile = null;
+        let lastRem = null;
+        let lastReset = null;
+
+        if (!userId) {
+          const userSpec = await buildGqlRequestUrl('UserByScreenName', {
+            screen_name: String(handle || ''),
+            withSafetyModeUserFields: true,
+          }, templates && templates.UserByScreenName);
+          if (!userSpec) {
+            reply({ ok: false, status: 0, error: '未找到用户信息查询模板，请刷新 X 后重试' });
+            return;
+          }
+          const uRes = await callXJson(userSpec, 'GET', undefined, targetLang);
+          lastRem = uRes.rateRemaining;
+          lastReset = uRes.rateReset;
+          if (!uRes.ok) {
+            reply({
+              ok: false,
+              status: uRes.status,
+              rateRemaining: lastRem != null ? Number(lastRem) : null,
+              rateReset: lastReset != null ? Number(lastReset) : null,
+              error: uRes.status === 429 ? 'rate_limited' : `HTTP ${uRes.status}`,
+            });
+            return;
+          }
+          profile = parseUserByScreenName(uRes.text);
+          if (!profile || !profile.userId) {
+            reply({ ok: false, status: 404, error: `未找到账号 @${handle}` });
+            return;
+          }
+          userId = profile.userId;
+        }
+
+        let twSpec = null;
+        if (!(templates && templates.UserOriginalsTimeline && !(templates && templates.UserTweets))) {
+          twSpec = await buildGqlRequestUrl('UserTweets', {
+            userId,
+            count: 30,
+            includePromotedContent: true,
+            withQuickPromoteEligibilityTweetFields: true,
+            withVoice: true,
+            withV2Timeline: true,
+          }, templates && templates.UserTweets);
+        }
+        if (!twSpec) {
+          twSpec = await buildGqlRequestUrl('UserOriginalsTimeline', {
+            userId,
+            count: 30,
+            includePromotedContent: true,
+            withQuickPromoteEligibilityTweetFields: true,
+            withVoice: true,
+          }, templates && templates.UserOriginalsTimeline);
+        }
+        if (!twSpec) {
+          reply({ ok: false, status: 0, profile, error: '未找到推文查询模板，请先浏览任意用户主页后重试' });
+          return;
+        }
+        const tRes = await callXJson(twSpec, 'GET', undefined, targetLang);
+        lastRem = tRes.rateRemaining != null ? tRes.rateRemaining : lastRem;
+        lastReset = tRes.rateReset != null ? tRes.rateReset : lastReset;
+        if (!tRes.ok) {
+          reply({
+            ok: false,
+            status: tRes.status,
+            profile,
+            rateRemaining: lastRem != null ? Number(lastRem) : null,
+            rateReset: lastReset != null ? Number(lastReset) : null,
+            error: tRes.status === 429 ? 'rate_limited' : `HTTP ${tRes.status}`,
+          });
+          return;
+        }
+        reply({
+          ok: true,
+          status: tRes.status,
+          profile,
+          tweetsBody: tRes.text,
+          rateRemaining: lastRem != null ? Number(lastRem) : null,
+          rateReset: lastReset != null ? Number(lastReset) : null,
+        });
+      } catch (e) {
+        reply({ ok: false, status: 0, error: (e && e.message) || 'network_error' });
+      }
       return;
     }
     if (ev.data.source === FETCH_ARTICLES_REQ) {

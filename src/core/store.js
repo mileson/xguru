@@ -5,6 +5,9 @@
 (function (root) {
   'use strict';
 
+  const Radar = () => (root.XP && root.XP.radar) || (typeof require === 'function' ? require('./radar.js') : null);
+  const Benchmarks = () => (root.XP && root.XP.benchmarks) || (typeof require === 'function' ? require('./benchmarks.js') : null);
+
   const KEEP_DAYS = 400;
   const KEEP_POST_DAYS = 120;
   const KEEP_SNAP_DAYS = 14;
@@ -29,6 +32,12 @@
       ocr: null,
       articleTitles: {},
       syncTemplates: {},
+      radarTemplates: {},
+      gqlTemplates: {},
+      radar: { items: [], updatedAt: 0, lastAutoSyncAt: 0 },
+      benchmarks: { list: [], candidates: [], dismissed: [], updatedAt: 0, lastAutoSyncAt: 0 },
+      copilot: { peekDay: '', peekCount: 0, lastPeekAt: 0, mutedUntil: 0, seenIds: [], adopted: [] },
+      rateLimitUntil: 0,
       onboardStarted: false,
       onboardSpotlightDismissed: false,
       onboardCelebrated: false,
@@ -272,7 +281,27 @@
     embedSidebar: true,
     lang: 'auto', // auto 跟随浏览器 | zh | en
     lastShareTemplate: null,
+    panelTab: 'me',
+    radarFilter: 'all',
+    bmTrack: 'all',
+    bmRange: 7,
+    bmSort: 'views',
+    copilotAutoPeek: true,
+    copilotTemplate: 'contrarian',
+    copilotPersona: '',
+    aiProvider: 'x-grok',
+    aiBaseUrl: '',
+    aiModel: '',
   };
+
+  async function loadAiKey() {
+    const r = await chrome.storage.local.get('xguruAiKey');
+    return String(r.xguruAiKey || '').trim();
+  }
+
+  async function saveAiKey(apiKey) {
+    await chrome.storage.local.set({ xguruAiKey: String(apiKey || '').trim() });
+  }
 
   async function loadSettings() {
     const r = await chrome.storage.local.get('settings');
@@ -280,11 +309,13 @@
     if (s.range !== 7 && s.range !== 30) s.range = 30; // 旧版的 28 天统一改为近 30 天
     s.autoSync = true;
     s.syncIntervalMin = 3;
+    s.copilotPersona = String(s.copilotPersona || '').replace(/\r\n?/g, '\n').trim().slice(0, 2000);
     return s;
   }
 
   async function saveSettings(patch) {
     const s = Object.assign(await loadSettings(), patch);
+    s.copilotPersona = String(s.copilotPersona || '').replace(/\r\n?/g, '\n').trim().slice(0, 2000);
     await chrome.storage.local.set({ settings: s });
     return s;
   }
@@ -302,8 +333,47 @@
     await chrome.storage.local.clear();
   }
 
+  function mergeRadarData(acct, incomingTweets, now) {
+    const R = Radar();
+    if (!R) return acct;
+    acct.radar = R.mergeRadar(acct.radar, incomingTweets, acct.posts, acct.handle, now);
+    const B = Benchmarks();
+    if (B) B.ingestPassiveTweets(acct, incomingTweets, now);
+    const bmList = acct.benchmarks && Array.isArray(acct.benchmarks.list) ? acct.benchmarks.list : [];
+    const dismissed = acct.benchmarks && Array.isArray(acct.benchmarks.dismissed) ? acct.benchmarks.dismissed : [];
+    const prevCand = acct.benchmarks && Array.isArray(acct.benchmarks.candidates) ? acct.benchmarks.candidates : [];
+    acct.benchmarks = Object.assign(
+      { list: [], candidates: [], dismissed: [], updatedAt: 0, lastAutoSyncAt: 0 },
+      acct.benchmarks,
+      { candidates: R.discoverCandidates(incomingTweets, bmList, acct.handle, prevCand, dismissed, now) }
+    );
+    return acct;
+  }
+
+  function mergeBenchmarkData(acct, handle, profile, tweets, now, opts) {
+    const B = Benchmarks();
+    if (!B) return acct;
+    if (profile) B.mergeBenchmarkProfile(acct, handle, profile, now);
+    if (Array.isArray(tweets)) B.mergeBenchmarkTweets(acct, handle, tweets, now, opts);
+    return acct;
+  }
+
+  function updateRateLimit(acct, remaining, resetSec, status, now) {
+    const ts = Number.isFinite(now) ? now : Date.now();
+    if (status === 429) {
+      const resetMs = Number(resetSec) > 0 ? Number(resetSec) * 1000 : ts + 15 * 60000;
+      acct.rateLimitUntil = Math.max(acct.rateLimitUntil || 0, Math.min(ts + 30 * 60000, Math.max(ts + 60000, resetMs)));
+      return acct;
+    }
+    const rem = Number(remaining);
+    if (Number.isFinite(rem) && rem <= 2 && Number(resetSec) > 0) {
+      acct.rateLimitUntil = Math.max(acct.rateLimitUntil || 0, Math.min(ts + 20 * 60000, Number(resetSec) * 1000));
+    }
+    return acct;
+  }
+
   const api = {
-    emptyAccount, mergeOverview, mergeContent, mergeArticleTitles, mergeOcr, recordPostSnaps, recordTodayTrace, load, save, update, loadSettings, saveSettings, loadLastHandle, saveLastHandle, clearAll, DEFAULT_SETTINGS,
+    emptyAccount, mergeOverview, mergeContent, mergeArticleTitles, mergeOcr, recordPostSnaps, recordTodayTrace, mergeRadarData, mergeBenchmarkData, updateRateLimit, load, save, update, loadSettings, saveSettings, loadAiKey, saveAiKey, loadLastHandle, saveLastHandle, clearAll, DEFAULT_SETTINGS,
   };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.XP = Object.assign(root.XP || {}, { store: api });

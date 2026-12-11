@@ -724,7 +724,8 @@ test('设置页渲染导出日志入口，引导目标与庆祝弹窗中英文�
   assert.ok(celebZh.includes('恭喜你，加入蓝V大神'));
   assert.ok(!celebZh.includes('留在当前页'));
   assert.ok(celebZh.includes('data-act="celebrate-home"'));
-  assert.ok(celebZh.includes('>回到主页<'));
+  assert.ok(celebZh.includes('data-act="celebrate-next-spirit"'));
+  assert.ok(celebZh.includes('>先跳过，回到主页<'));
 
   // 无头像时回退到品牌标志，且无波纹
   const celebNoAvatar = V.render(mZh, { celebrateModal: true });
@@ -737,7 +738,8 @@ test('设置页渲染导出日志入口，引导目标与庆祝弹窗中英文�
   assert.ok(!celebEn.includes('celeb-ring'));
   assert.ok(celebEn.includes('Welcome to XGuru!'));
   assert.ok(celebEn.includes('Eligibility &amp; progress synced') || celebEn.includes('Eligibility & progress synced'));
-  assert.ok(celebEn.includes('>Go to Home<'));
+  assert.ok(celebEn.includes('data-act="celebrate-next-spirit"'));
+  assert.ok(celebEn.includes('>Skip to Home<'));
   assert.ok(!/[\u4e00-\u9fa5]/.test(celebEn), 'English celebration modal should not contain Chinese');
 
   const celebNotEligZh = V.render(mZh, { celebrateModal: true });
