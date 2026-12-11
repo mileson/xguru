@@ -90,8 +90,16 @@ b { font-weight: 700; }
 .bar { height: 6px; border-radius: 3px; background: var(--line); margin-top: 4px; overflow: hidden; }
 .bar i { display: block; height: 100%; background: var(--blue); border-radius: 3px; }
 
+.big-row { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: 4px 6px; margin-top: 2px; }
 .big { font-size: 26px; font-weight: 800; letter-spacing: -.5px; margin-top: 2px; font-variant-numeric: tabular-nums; }
+.big-row .big { margin-top: 0; }
+.big-row.has-pill .big { font-size: 23px; }
 .big .cap { font-size: 12px; font-weight: 400; color: var(--mute); margin-left: 8px; letter-spacing: 0; }
+.hist-pill {
+  flex: none; font-size: 10px; font-weight: 600; color: var(--blue);
+  background: rgba(29, 155, 240, .1); padding: 2px 7px; border-radius: 999px; white-space: nowrap;
+}
+.wrap.dark .hist-pill { background: rgba(29, 155, 240, .16); }
 .est { margin-top: 4px; padding: 8px 10px; border-radius: 10px; background: rgba(29,155,240,.08); }
 .est b { font-size: 16px; color: var(--blue); }
 .range { color: var(--mute); font-size: 12px; margin-left: 4px; }
@@ -311,6 +319,24 @@ b { font-weight: 700; }
 .col.next .amt { color: var(--blue); font-size: 13px; }
 .col.next .d { color: var(--fg); font-weight: 700; }
 .col.accrual i { background: repeating-linear-gradient(135deg, rgba(245,179,1,.9) 0 4px, rgba(245,179,1,.45) 4px 8px); }
+.chart-split { display: flex; align-items: stretch; gap: 6px; height: 118px; margin-top: 10px; position: relative; }
+.chart-pin { flex: none; width: 54px; padding-right: 6px; border-right: 1px solid var(--line); display: flex; }
+.chart-pin .col { width: 100%; }
+.chart-pin .col .track { max-width: 48px; }
+.chart-scroll-wrap { position: relative; flex: 1; min-width: 0; display: flex; }
+.chart-scroll {
+  display: flex; align-items: flex-end; gap: 6px; width: 100%; height: 100%;
+  overflow-x: auto; overscroll-behavior-x: contain; scrollbar-width: none; padding-right: 18px;
+}
+.chart-scroll::-webkit-scrollbar { display: none; }
+.chart-scroll .col.slot-a { flex: none; width: 42px; }
+.chart-scroll .col.slot-a .amt { font-size: 11px; }
+.chart-scroll .col.slot-a .track { max-width: 28px; }
+.scroll-fade {
+  position: absolute; top: 0; right: 0; bottom: 0; width: 22px; pointer-events: none;
+  background: linear-gradient(90deg, rgba(255, 255, 255, 0), rgba(255, 255, 255, .94));
+}
+.wrap.dark .scroll-fade { background: linear-gradient(90deg, rgba(22, 24, 28, 0), rgba(22, 24, 28, .94)); }
 .legend { display: flex; flex-wrap: wrap; gap: 4px 12px; justify-content: center; font-size: 11px; color: var(--mute); margin-top: 6px; }
 .legend span { display: flex; align-items: center; gap: 4px; }
 .lg { width: 8px; height: 8px; border-radius: 2px; display: inline-block; }
@@ -779,7 +805,20 @@ b { font-weight: 700; }
 }
 .exp-head { padding: 14px 16px 10px; border-bottom: 1px solid var(--line); flex: none; }
 .exp-title-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
-.exp-title { font-size: 16px; font-weight: 800; letter-spacing: -.2px; }
+.exp-title { font-size: 16px; font-weight: 800; letter-spacing: -.2px; min-width: 0; }
+.exp-actions { display: inline-flex; align-items: center; gap: 6px; flex: none; }
+.exp-share-btn {
+  height: 30px; padding: 0 11px; border-radius: 999px;
+  border: 1px solid rgba(29, 155, 240, .26); background: rgba(29, 155, 240, .10); color: var(--blue);
+  font-size: 12px; font-weight: 700; display: inline-flex; align-items: center; gap: 5px;
+  cursor: pointer; flex: none; white-space: nowrap;
+  transition: background .15s ease, border-color .15s ease, transform .1s ease;
+}
+.exp-share-btn svg { width: 14px; height: 14px; flex: none; }
+.exp-share-btn:hover { background: rgba(29, 155, 240, .18); border-color: rgba(29, 155, 240, .48); }
+.exp-share-btn:active { transform: scale(.97); }
+.wrap.dark .exp-share-btn { background: rgba(29, 155, 240, .16); border-color: rgba(29, 155, 240, .34); color: #5bc0ff; }
+.wrap.dark .exp-share-btn:hover { background: rgba(29, 155, 240, .25); border-color: rgba(29, 155, 240, .55); }
 .exp-close {
   width: 30px; height: 30px; border-radius: 10px; color: var(--mute); font-size: 14px;
   display: inline-flex; align-items: center; justify-content: center; flex: none;

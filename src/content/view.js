@@ -636,14 +636,11 @@
       out.push(renderTrend(m, L('近 7 天认证曝光', 'Verified views · 7d')));
       return out.join('');
     }
-    out.push(`<div class="big">${fmtMoney(e.total)}<span class="cap">${L('累计收益', 'total earned')}</span></div>`);
-
-    // 柱状图：已发放 → 下次（预估）→ 累计中
-    const cols = [];
-    const past = (m.payouts || []).slice(0, 3).reverse();
-    for (const p of past) cols.push({ kind: 'past', amt: p.amount, label: money0(p.amount), date: fmtDay(p.date), tip: renderPastTip(p, e.payoutStats && e.payoutStats[p.date]) });
+    // 柱状图：最新（下次预估）在最左 → 累计中（如有）→ 已发放按时间由近到远向右排列
+    const past = (m.payouts || []).slice().sort((a, b) => (a.date < b.date ? 1 : -1));
     const ne = e.nextEst;
     const showEarned = !!(ne && ne.projected && !ne.fromHistory && ne.soFar != null && ne.soFar > 0 && ne.est && ne.est.mid > 0);
+    let nextCol = null;
     if (e.next) {
       if (ne && ne.est) {
         const modeNote = ne.fromHistory
@@ -651,7 +648,7 @@
           : ne.projected
             ? L('按本期目前日均曝光推算整期，估算仅供参考。', 'Projected from this period\'s daily average so far. Estimate only.')
             : L('按历史单价与本期蓝V曝光估算，仅供参考。', 'Based on past rate and this period\'s verified views. Estimate only.');
-        cols.push({
+        nextCol = {
           kind: 'next', amt: ne.est.mid, lo: ne.est.lo, hi: ne.est.hi, label: money0(ne.est.mid), date: fmtDay(e.next),
           soFar: showEarned ? ne.soFar : null,
           soFarLabel: showEarned ? money0(ne.soFar) : '',
@@ -664,14 +661,32 @@
             !ne.fromHistory && [L('本期蓝V曝光', 'Verified views'), fmtCount(ne.impV)],
             !ne.fromHistory && ne.projected && [L('预计整期曝光', 'Projected full period'), fmtCount(ne.projectedImpV)],
           ], modeNote),
-        });
+        };
       } else {
-        cols.push({ kind: 'next pending', amt: 0, label: L('待估', 'TBD'), date: fmtDay(e.next) });
+        nextCol = { kind: 'next pending', amt: 0, label: L('待估', 'TBD'), date: fmtDay(e.next) };
       }
     }
     const a = e.accrual;
-    if (a && a.est) cols.push({ kind: 'accrual', amt: a.est.mid, label: money0(a.est.mid), date: fmtDay(a.payDate),
-      tip: tip(L(`${fmtDay(a.payDate)} 发放 · 累计中`, `Payout ${fmtDay(a.payDate)} · accruing`), [[L('目前累计', 'So far'), '~' + fmtMoney(a.est.mid, 0), true], [L('累计起点', 'Started'), fmtDay(a.from)], [L('已累计认证曝光', 'Verified so far'), fmtCount(a.impV)], m.dataTo && [L('数据截至', 'Data through'), fmtDay(m.dataTo)]], L('这一期还在增长，数字会继续变化', 'Still growing; numbers will change')) });
+    const accrualCol = a && a.est
+      ? {
+          kind: 'accrual', amt: a.est.mid, label: money0(a.est.mid), date: fmtDay(a.payDate),
+          tip: tip(L(`${fmtDay(a.payDate)} 发放 · 累计中`, `Payout ${fmtDay(a.payDate)} · accruing`), [[L('目前累计', 'So far'), '~' + fmtMoney(a.est.mid, 0), true], [L('累计起点', 'Started'), fmtDay(a.from)], [L('已累计认证曝光', 'Verified so far'), fmtCount(a.impV)], m.dataTo && [L('数据截至', 'Data through'), fmtDay(m.dataTo)]], L('这一期还在增长，数字会继续变化', 'Still growing; numbers will change')),
+        }
+      : null;
+    const pastCols = past.map((p) => ({
+      kind: 'past',
+      amt: p.amount,
+      label: money0(p.amount),
+      date: fmtDay(p.date),
+      tip: renderPastTip(p, e.payoutStats && e.payoutStats[p.date]),
+    }));
+    const rightCols = [accrualCol, ...pastCols].filter(Boolean);
+    const cols = [nextCol, ...rightCols].filter(Boolean);
+    const useSplit = !!(nextCol && rightCols.length >= 4);
+    const showScrollHint = (useSplit && rightCols.length > 5) || (!nextCol && rightCols.length > 6);
+    const pillText = past.length ? L(`共 ${past.length} 期 · 右侧可滑 →`, `${past.length} payouts · scroll →`) : '';
+    out.push(`<div class="big-row${showScrollHint && pillText ? ' has-pill' : ''}"><div class="big">${fmtMoney(e.total)}<span class="cap">${L('累计收益', 'total earned')}</span></div>${showScrollHint && pillText ? `<span class="hist-pill">${pillText}</span>` : ''}</div>`);
+
     const max = Math.max(1, ...cols.map((c) => c.amt || 0));
     const pct = (v) => Math.max(2, Math.round((v / max) * 100));
     if (cols.length) {
@@ -688,19 +703,27 @@
         }
         return `<span class="so-far" style="height:${soFarPct}%"></span>`;
       };
-      const legendItems = showEarned
-        ? `<span><i class="lg past"></i>${L('已发放', 'Paid')}</span><span><i class="lg earned"></i>${L('已赚', 'Earned')} <b class="lg-val">${money0(ne.soFar)}</b></span><span><i class="lg next"></i>${L('整期预估', 'Full est.')}<button type="button" class="q-btn" data-tip="wide" aria-label="${L('预估怎么算的', 'How it\'s estimated')}">?<span class="tip-src" hidden>${renderCalc(e)}</span></button></span>`
-        : `<span><i class="lg past"></i>${L('已发放', 'Paid')}</span><span><i class="lg next"></i>${L('下次预估', 'Next (est.)')}<button type="button" class="q-btn" data-tip="wide" aria-label="${L('预估怎么算的', 'How it\'s estimated')}">?<span class="tip-src" hidden>${renderCalc(e)}</span></button></span>`;
-      out.push(`<div class="chart">${cols.map((c) => {
+      const renderCol = (c, extraCls) => {
         const barPct = c.amt ? pct(c.amt) : 42;
         return `
-        <div class="col ${c.kind}"${c.tip ? ' data-tip="1"' : ''}>${c.tip || ''}
+        <div class="col ${c.kind}${extraCls || ''}"${c.tip ? ' data-tip="1"' : ''}>${c.tip || ''}
           <span class="amt">${c.label}</span>
           <div class="track"><i style="height:${barPct}%">${renderInnerBar(c, barPct)}</i></div>
           <span class="d">${c.date}</span>
         </div>`;
-      }).join('')}</div>
-        <div class="legend">${legendItems}${a && a.est ? `<span><i class="lg accrual"></i>${L('累计中', 'Accruing')}</span>` : ''}</div>`);
+      };
+      const legendItems = showEarned
+        ? `<span><i class="lg past"></i>${L('已发放', 'Paid')}</span><span><i class="lg earned"></i>${L('已赚', 'Earned')} <b class="lg-val">${money0(ne.soFar)}</b></span><span><i class="lg next"></i>${L('整期预估', 'Full est.')}<button type="button" class="q-btn" data-tip="wide" aria-label="${L('预估怎么算的', 'How it\'s estimated')}">?<span class="tip-src" hidden>${renderCalc(e)}</span></button></span>`
+        : `<span><i class="lg past"></i>${L('已发放', 'Paid')}</span><span><i class="lg next"></i>${L('下次预估', 'Next (est.)')}<button type="button" class="q-btn" data-tip="wide" aria-label="${L('预估怎么算的', 'How it\'s estimated')}">?<span class="tip-src" hidden>${renderCalc(e)}</span></button></span>`;
+      let chartHtml;
+      if (useSplit) {
+        chartHtml = `<div class="chart-split"><div class="chart-pin">${renderCol(nextCol)}</div><div class="chart-scroll-wrap"><div class="chart-scroll">${rightCols.map((c) => renderCol(c, ' slot-a')).join('')}</div>${showScrollHint ? '<div class="scroll-fade" aria-hidden="true"></div>' : ''}</div></div>`;
+      } else if (!nextCol && rightCols.length > 6) {
+        chartHtml = `<div class="chart-split"><div class="chart-scroll-wrap"><div class="chart-scroll">${rightCols.map((c) => renderCol(c, ' slot-a')).join('')}</div><div class="scroll-fade" aria-hidden="true"></div></div></div>`;
+      } else {
+        chartHtml = `<div class="chart">${cols.map((c) => renderCol(c)).join('')}</div>`;
+      }
+      out.push(`${chartHtml}<div class="legend">${legendItems}${a && a.est ? `<span><i class="lg accrual"></i>${L('累计中', 'Accruing')}</span>` : ''}</div>`);
     }
 
     // 发放周期进度
@@ -1609,7 +1632,10 @@
     const inner = `<div class="exp-head">
       <div class="exp-title-row">
         <div class="exp-title">${esc(title)}</div>
-        <button type="button" class="exp-close" data-act="close-exposure" title="${L('关闭', 'Close')}" aria-label="${L('关闭', 'Close')}">✕</button>
+        <div class="exp-actions">
+          <button type="button" class="exp-share-btn" data-act="exp-share" title="${L('分享曝光卡片', 'Share views card')}" aria-label="${L('分享曝光卡片', 'Share views card')}">${ICONS.share}<span>${L('分享图片', 'Share')}</span></button>
+          <button type="button" class="exp-close" data-act="close-exposure" title="${L('关闭', 'Close')}" aria-label="${L('关闭', 'Close')}">✕</button>
+        </div>
       </div>
       <div class="exp-note">${esc(note)}</div>
       <div class="exp-summary">${summaryCards.map((c) => `<div class="exp-kpi"><div class="exp-kpi-k">${esc(c[0])}</div><div class="exp-kpi-v${c[3] ? ` ${c[3]}` : ''}">${esc(c[1])}</div>${c[2] ? `<div class="exp-kpi-sub">${esc(c[2])}</div>` : ''}</div>`).join('')}</div>

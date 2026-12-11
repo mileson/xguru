@@ -29,12 +29,14 @@
     'CreatorStudioTabBarItemQuery',
   ]);
   const ANALYTICS_OR_CREATOR_PATH = /^\/i\/(account_analytics|jf\/creators\/)/;
-  const ACCOUNT_SETTINGS_RE = /\/1\.1\/account\/settings\.json(?:\?|$)/;
+  const ACCOUNT_SETTINGS_RE = /\/1\.1\/account\/(?:settings|verify_credentials)\.json(?:\?|$)/;
+  const VIEWER_GQL_RE = /^(?:viewer(?:query|data|v2)?|accountswitcher|fetchviewer)$/i;
   const OCR_PATH = /^\/i\/jf\/creators\/original_content_rewards/;
   const OCR_JFAPI = /\/i\/jfapi\/creators\/original_content_rewards\b/;
   const OCR_API = /\/i\/(api|jf|jfapi)\//;
   const TAG = 'xguru:capture';
   const READY_MSG = 'xguru:ready';
+  const TAP_READY_MSG = 'xguru:tap-ready';
   const ROUTE_MSG = 'xguru:route';
   const GQL_SEEN_MSG = 'xguru:gql-seen';
   const SYNC_REQ = 'xguru:sync-req';
@@ -78,6 +80,7 @@
     if (gql) {
       const canon = WATCH_OP_CANONICAL[gql.opName.toLowerCase()];
       if (canon) return canon;
+      if (VIEWER_GQL_RE.test(gql.opName)) return 'viewerProfile';
     }
     if (ACCOUNT_SETTINGS_RE.test(String(url || ''))) return 'accountSettings';
     if (OCR_JFAPI.test(url)) return 'ocrApi';
@@ -194,11 +197,50 @@
     window.postMessage(payload, location.origin);
   }
 
-  function extractAccountScreenName(rawText) {
+  function readNodeAvatar(node) {
+    if (!node || typeof node !== 'object') return undefined;
+    const raw = node.profile_image_url_https ||
+      (node.avatar && (node.avatar.image_url || node.avatar.imageUrl)) ||
+      node.profile_image_url || '';
+    return typeof raw === 'string' && raw.startsWith('https://pbs.twimg.com/') ? raw : undefined;
+  }
+
+  function findViewerNode(node, depth) {
+    if (!node || typeof node !== 'object' || depth > 5) return null;
+    if (Array.isArray(node)) {
+      for (let i = 0; i < Math.min(node.length, 10); i++) {
+        const hit = findViewerNode(node[i], depth + 1);
+        if (hit) return hit;
+      }
+      return null;
+    }
+    const rawSn = typeof node.screen_name === 'string'
+      ? node.screen_name
+      : (typeof node.screenName === 'string' ? node.screenName : '');
+    const sn = rawSn.trim();
+    if (/^[A-Za-z0-9_]{1,15}$/.test(sn)) {
+      const rawName = typeof node.name === 'string' ? node.name.trim() : '';
+      return { screen_name: sn, name: rawName || undefined, avatar: readNodeAvatar(node) };
+    }
+    for (const k of Object.keys(node)) {
+      const v = node[k];
+      if (v && typeof v === 'object') {
+        const hit = findViewerNode(v, depth + 1);
+        if (hit) {
+          if (!hit.avatar) hit.avatar = readNodeAvatar(node);
+          if (!hit.name && typeof node.name === 'string' && node.name.trim()) hit.name = node.name.trim();
+          return hit;
+        }
+      }
+    }
+    return null;
+  }
+
+  function extractViewerProfile(rawText) {
     try {
       const obj = JSON.parse(rawText);
-      const sn = obj && typeof obj.screen_name === 'string' ? obj.screen_name.trim() : '';
-      return /^[A-Za-z0-9_]{1,15}$/.test(sn) ? JSON.stringify({ screen_name: sn }) : null;
+      const hit = findViewerNode(obj, 0);
+      return hit ? JSON.stringify(hit) : null;
     } catch (e) {
       return null;
     }
@@ -209,8 +251,8 @@
     if (!op || !body) return;
     let safeBody = body;
     let safeTpl = tpl || null;
-    if (op === 'accountSettings') {
-      safeBody = extractAccountScreenName(body);
+    if (op === 'accountSettings' || op === 'viewerProfile') {
+      safeBody = extractViewerProfile(body);
       if (!safeBody) return;
       safeTpl = null;
     }
@@ -242,7 +284,7 @@
           init && init.headers ? pickHeaders(init.headers) : {}
         );
         const body = init && typeof init.body === 'string' ? init.body : null;
-        const tpl = op === 'accountSettings' ? null : { url: String(url), method, headers, body };
+        const tpl = (op === 'accountSettings' || op === 'viewerProfile') ? null : { url: String(url), method, headers, body };
         if (op === 'ocrApi' && OCR_JFAPI.test(String(url))) {
           p.then((res) => res.clone().arrayBuffer().then((buf) => forward(url, bytesToBase64(buf), tpl, op, 'base64'))).catch(() => {});
         } else {
@@ -270,7 +312,7 @@
         this.__xguru = { op, url: sUrl, method: mUpper, headers: {}, body: null };
         this.addEventListener('load', () => {
           try {
-            const tpl = op === 'accountSettings' ? null : (this.__xguru || null);
+            const tpl = (op === 'accountSettings' || op === 'viewerProfile') ? null : (this.__xguru || null);
             if (this.responseType === '' || this.responseType === 'text') forward(sUrl, this.responseText, tpl, op, 'text');
             else if (this.responseType === 'json') forward(sUrl, JSON.stringify(this.response), tpl, op, 'text');
             else if (this.responseType === 'arraybuffer' && this.response instanceof ArrayBuffer) {
@@ -335,6 +377,38 @@
     return null;
   }
 
+  function findResourceOp(opName) {
+    if (typeof performance === 'undefined' || typeof performance.getEntriesByType !== 'function') return null;
+    try {
+      const entries = performance.getEntriesByType('resource') || [];
+      for (let i = entries.length - 1; i >= 0; i--) {
+        const raw = entries[i] && entries[i].name;
+        const info = extractGqlInfo(raw);
+        if (!info || info.opName.toLowerCase() !== String(opName).toLowerCase()) continue;
+        const u = parseXUrl(raw);
+        const queryIdMatch = /\/graphql\/([^/]+)\//.exec(u.pathname);
+        if (!queryIdMatch) continue;
+        const features = {};
+        const fieldToggles = {};
+        try {
+          const f = JSON.parse(u.searchParams.get('features') || '{}');
+          if (f && typeof f === 'object') Object.assign(features, f);
+        } catch (e) { /* 忽略 */ }
+        try {
+          const ft = JSON.parse(u.searchParams.get('fieldToggles') || '{}');
+          if (ft && typeof ft === 'object') Object.assign(fieldToggles, ft);
+        } catch (e) { /* 忽略 */ }
+        return {
+          queryId: queryIdMatch[1],
+          origin: u.origin,
+          prefix: u.pathname.startsWith('/i/api/') ? '/i/api/graphql' : '/graphql',
+          metadata: { featureSwitches: Object.keys(features), fieldToggles: Object.keys(fieldToggles) },
+        };
+      }
+    } catch (e) { /* 忽略 */ }
+    return null;
+  }
+
   let lastEmittedPath = location.pathname;
   function notifyRouteChange() {
     try {
@@ -358,11 +432,11 @@
   }
   window.addEventListener('popstate', notifyRouteChange);
   setTimeout(() => {
-    if (!mainReady && earlyQueue.length) {
+    if (!mainReady) {
       mainReady = true;
       flushEarlyQueue();
     }
-  }, 4000);
+  }, 2000);
 
   /* 接收插件的同源只读同步指令与文章标题回填请求 */
   window.addEventListener('message', async (ev) => {
@@ -374,20 +448,48 @@
     }
     if (ev.data.source === FETCH_ARTICLES_REQ) {
       const reply = (payload) => window.postMessage(Object.assign({ source: FETCH_ARTICLES_DONE }, payload), location.origin);
-      const { userId, auth } = ev.data;
-      if (!userId || !auth) {
-        reply({ ok: false, reason: !userId ? 'no_user_id' : 'no_sync_cred', status: 0 });
-        return;
-      }
-      const opMeta = findWebpackOp('UserArticlesTweets');
-      if (!opMeta || !opMeta.queryId) {
-        const chunks = Array.isArray(window.webpackChunk_twitter_responsive_web)
-          ? window.webpackChunk_twitter_responsive_web.length
-          : -1;
-        reply({ ok: false, reason: 'no_webpack_op', status: 0, chunks });
+      const { userId, auth, tpl } = ev.data;
+      const useAuth = auth || lastAuth;
+      const validTpl = tpl && tpl.url && parseXUrl(tpl.url) ? tpl : null;
+      if (!useAuth) {
+        reply({ ok: false, reason: 'no_sync_cred', status: 0 });
         return;
       }
       const ct0 = readCt0();
+      if (validTpl) {
+        if (!ct0) {
+          reply({ ok: false, reason: 'no_ct0', status: 0 });
+          return;
+        }
+        try {
+          const headers = Object.assign({}, pickHeaders(validTpl.headers), {
+            authorization: useAuth,
+            'x-csrf-token': ct0,
+            'x-twitter-active-user': 'yes',
+            'x-twitter-auth-type': 'OAuth2Session',
+          });
+          const opts = { method: validTpl.method || 'GET', headers, credentials: 'include' };
+          if (validTpl.body && opts.method !== 'GET' && opts.method !== 'HEAD') opts.body = validTpl.body;
+          const res = await origFetch.call(window, validTpl.url, opts);
+          if (res.ok) {
+            const text = await res.text();
+            forward(validTpl.url, text, null, matchOp(validTpl.url) || 'UserArticlesTweets');
+            reply({ ok: true, status: res.status, len: text.length });
+            return;
+          }
+        } catch (e) { /* 回退其它方式 */ }
+      }
+      if (!userId) {
+        reply({ ok: false, reason: 'no_user_id', status: 0 });
+        return;
+      }
+      const opMeta = findWebpackOp('UserArticlesTweets') || findResourceOp('UserArticlesTweets');
+      if (!opMeta || !opMeta.queryId) {
+        const hasWebpack = Array.isArray(window.webpackChunk_twitter_responsive_web);
+        const chunks = hasWebpack ? window.webpackChunk_twitter_responsive_web.length : -1;
+        reply({ ok: false, reason: hasWebpack ? 'no_webpack_op' : 'x_web_no_op', status: 0, chunks });
+        return;
+      }
       if (!ct0) {
         reply({ ok: false, reason: 'no_ct0', status: 0, queryId: opMeta.queryId });
         return;
@@ -402,9 +504,10 @@
           features: JSON.stringify(features),
           fieldToggles: JSON.stringify(fieldToggles),
         });
-        const url = `/i/api/graphql/${opMeta.queryId}/UserArticlesTweets?${q}`;
+        const prefix = (opMeta.origin || '') + (opMeta.prefix || '/i/api/graphql');
+        const url = `${prefix}/${opMeta.queryId}/UserArticlesTweets?${q}`;
         const headers = {
-          authorization: auth,
+          authorization: useAuth,
           'x-csrf-token': ct0,
           'x-twitter-active-user': 'yes',
           'x-twitter-auth-type': 'OAuth2Session',
@@ -465,4 +568,7 @@
     }));
     window.postMessage({ source: SYNC_DONE, id, synced, failed, timings }, location.origin);
   });
+  try {
+    window.postMessage({ source: TAP_READY_MSG }, location.origin);
+  } catch (e) { /* 不影响页面 */ }
 })();

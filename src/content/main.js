@@ -69,14 +69,21 @@
   const RESERVED_X_PATHS = new Set([
     'home', 'explore', 'notifications', 'messages', 'settings', 'compose',
     'search', 'i', 'jobs', 'lists', 'bookmarks', 'communities', 'premium',
+    'grok', 'tos', 'privacy', 'login', 'logout', 'signup', 'intent',
+    'share', 'download', 'about', 'help', 'money', 'calls', 'chat',
+    'articles', 'history', 'verified', 'creators',
   ]);
+
+  const GENERIC_AVATAR_ALT_RE = /^(?:avatar|profile|account|user|头像|頭像|账号|帳號|个人资料|個人資料|アカウント|プロフィール)$/i;
+  const AVATAR_IMG_SEL = 'img[src*="pbs.twimg.com/profile_images/"]';
 
   function findAccountSwitcherBtn(currentHandle) {
     const byTestId = document.querySelector('[data-testid="SideNav_AccountSwitcher_Button"]');
     if (byTestId) return byTestId;
-    const buttons = document.querySelectorAll('header button');
     const targetAt = currentHandle ? '@' + String(currentHandle).toLowerCase() : null;
+    const buttons = document.querySelectorAll('header button, nav button, [role="navigation"] button');
     for (const btn of buttons) {
+      if (btn.closest && btn.closest('main, [data-testid="primaryColumn"]')) continue;
       const txt = btn.textContent || '';
       if (targetAt) {
         if (txt.toLowerCase().includes(targetAt)) return btn;
@@ -84,7 +91,24 @@
         return btn;
       }
     }
-    return null;
+    const menuBtns = document.querySelectorAll(
+      'button[aria-label="Account menu" i], button[aria-label="账号菜单"], button[aria-label="帳戶選單"], button[aria-label="アカウントメニュー"], header button[aria-haspopup], nav button[aria-haspopup]'
+    );
+    let fallbackMenu = null;
+    for (const btn of menuBtns) {
+      if (btn.querySelector(AVATAR_IMG_SEL)) return btn;
+      if (!fallbackMenu) fallbackMenu = btn;
+    }
+    for (const btn of buttons) {
+      if (btn.querySelector(AVATAR_IMG_SEL)) return btn;
+    }
+    return fallbackMenu;
+  }
+
+  function extractSingleSegmentHandle(href) {
+    const m = /^\/([A-Za-z0-9_]{1,15})(?:\/|$)/.exec(String(href || '').trim());
+    if (!m) return null;
+    return RESERVED_X_PATHS.has(m[1].toLowerCase()) ? null : m[1];
   }
 
   function detectHandle() {
@@ -92,13 +116,26 @@
     const m = btn && /@([A-Za-z0-9_]{1,15})/.exec(btn.textContent || '');
     if (m) return m[1];
     const prof = document.querySelector('a[data-testid="AppTabBar_Profile_Link"]');
-    const h = prof && /^\/([A-Za-z0-9_]{1,15})$/.exec(prof.getAttribute('href') || '');
-    if (h && !RESERVED_X_PATHS.has(h[1].toLowerCase())) return h[1];
-    const ariaProf = document.querySelector(
-      'header nav a[aria-label="Profile" i], header nav a[aria-label="个人资料"], header nav a[aria-label="個人資料"], header nav a[aria-label="プロフィール"]'
+    const h = prof && extractSingleSegmentHandle(prof.getAttribute('href'));
+    if (h) return h;
+    const ariaLinks = document.querySelectorAll(
+      'nav a[aria-label="Profile" i], nav a[aria-label="个人资料"], nav a[aria-label="個人資料"], nav a[aria-label="プロフィール"], nav a[aria-label="Perfil" i], nav a[aria-label="Profil" i], nav a[aria-label="프로필"]'
     );
-    const ah = ariaProf && /^\/([A-Za-z0-9_]{1,15})(?:\/|$)/.exec(ariaProf.getAttribute('href') || '');
-    if (ah && !RESERVED_X_PATHS.has(ah[1].toLowerCase())) return ah[1];
+    for (const a of ariaLinks) {
+      const ah = extractSingleSegmentHandle(a.getAttribute('href'));
+      if (ah) return ah;
+    }
+    // x-web 无 aria-label/多语言兜底：从含 /home 的主导航中提取单段个人主页链接
+    const navs = document.querySelectorAll('nav, [role="navigation"]');
+    for (const nav of navs) {
+      if (!nav.querySelector('a[href="/home"], a[href="/explore"]')) continue;
+      for (const a of nav.querySelectorAll('a[href]')) {
+        const href = String(a.getAttribute('href') || '').trim();
+        if (!/^\/[A-Za-z0-9_]{1,15}$/.test(href)) continue;
+        const cand = extractSingleSegmentHandle(href);
+        if (cand) return cand;
+      }
+    }
     return null;
   }
 
@@ -136,7 +173,14 @@
         if (t && lines[lines.length - 1] !== t) lines.push(t);
       }
     }
-    return P.extractDisplayNameFromLines(lines, currentHandle);
+    const fromText = P.extractDisplayNameFromLines(lines, currentHandle);
+    if (fromText) return fromText;
+    const avatarImg = btn.querySelector(AVATAR_IMG_SEL) || document.querySelector(`header ${AVATAR_IMG_SEL}, nav ${AVATAR_IMG_SEL}`);
+    const alt = avatarImg ? (avatarImg.getAttribute('alt') || '').trim() : '';
+    if (alt && currentHandle && !alt.startsWith('@') && !GENERIC_AVATAR_ALT_RE.test(alt)) {
+      return P.extractDisplayNameFromLines([alt, '@' + currentHandle], currentHandle);
+    }
+    return null;
   }
 
   async function syncOnboardingState() {
@@ -194,25 +238,27 @@
       (p) => p && p.kind === 'article' && !p.text && !articleFetchAttempted.has(prefix + (p.articleId || p.id))
     );
     if (!missing.length) return;
-    if (!acct.userId) {
+    const templates = acct.syncTemplates || {};
+    const articleTpl = templates.UserArticlesTweets || templates.ArticleEntitiesSlice || null;
+    if (!acct.userId && !articleTpl) {
       logArticleSkip('no_user_id', { missing: missing.length });
       return;
     }
     let auth = null;
-    for (const tpl of Object.values(acct.syncTemplates || {})) {
+    for (const tpl of Object.values(templates)) {
       if (tpl && tpl.headers && tpl.headers.authorization) {
         auth = tpl.headers.authorization;
         break;
       }
     }
     if (!auth) {
-      logArticleSkip('no_sync_cred', { missing: missing.length, ops: Object.keys(acct.syncTemplates || {}) });
+      logArticleSkip('no_sync_cred', { missing: missing.length, ops: Object.keys(templates) });
       return;
     }
     pendingArticleKeys = missing.map((p) => prefix + (p.articleId || p.id));
     for (const k of pendingArticleKeys) articleFetchAttempted.add(k);
     logEvent('info', 'articles.fetch_start', { missing: missing.length, retry: articleWebpackRetries, path: location.pathname });
-    window.postMessage({ source: 'xguru:fetch-articles', userId: acct.userId, auth }, location.origin);
+    window.postMessage({ source: 'xguru:fetch-articles', userId: acct.userId || null, auth, tpl: articleTpl }, location.origin);
   }
 
   /* ---------- 采集：数据分析接口 ---------- */
@@ -263,7 +309,7 @@
 
   async function ingest(msg) {
     const now = Date.now();
-    if (msg.op === 'accountSettings') {
+    if (msg.op === 'accountSettings' || msg.op === 'viewerProfile') {
       let info;
       try {
         info = JSON.parse(msg.body);
@@ -272,6 +318,21 @@
       }
       const sn = info && typeof info.screen_name === 'string' ? info.screen_name.trim() : '';
       if (sn && !handle) await setHandle(sn, false);
+      if (sn && handle && acct && sn.toLowerCase() === handle.toLowerCase()) {
+        const netName = typeof info.name === 'string' ? info.name.trim() : '';
+        const netAvatar = typeof info.avatar === 'string' && info.avatar.startsWith('https://pbs.twimg.com/')
+          ? info.avatar.replace('_normal.', '_bigger.')
+          : '';
+        const needName = !!(netName && !acct.displayName);
+        const needAvatar = !!(netAvatar && !acct.avatar);
+        if (needName || needAvatar) {
+          acct = await S.update(handle, (a) => {
+            if (needName) a.displayName = netName;
+            if (needAvatar) a.avatar = netAvatar;
+          });
+          if (settings) renderSoon();
+        }
+      }
       return;
     }
     if (msg.op === 'ocrApi') {
@@ -386,7 +447,12 @@
       }
       if (!handle) return void pending.push(msg);
       const untitledBefore = (acct && acct.posts ? acct.posts : []).filter((p) => p && p.kind === 'article' && !p.text).length;
-      acct = await S.update(handle, (a) => S.mergeArticleTitles(a, parsed));
+      acct = await S.update(handle, (a) => {
+        S.mergeArticleTitles(a, parsed);
+        if (msg.tpl && (!msg.fromReplay || !a.syncTemplates || !a.syncTemplates[msg.op])) {
+          a.syncTemplates = Object.assign({}, a.syncTemplates, { [msg.op]: msg.tpl });
+        }
+      });
       const remainingUntitled = (acct && acct.posts ? acct.posts : []).filter((p) => p && p.kind === 'article' && !p.text).length;
       logEvent('info', 'ingest.article_titles_ok', {
         op: msg.op,
@@ -503,6 +569,10 @@
 
   window.addEventListener('message', (ev) => {
     if (ev.source !== window || !ev.data) return;
+    if (ev.data.source === 'xguru:tap-ready') {
+      window.postMessage({ source: 'xguru:ready' }, location.origin);
+      return;
+    }
     if (ev.data.source === 'xguru:capture') ingest(ev.data);
     else if (ev.data.source === 'xguru:route') handleRouteChange();
     else if (ev.data.source === 'xguru:gql-seen') {
@@ -668,7 +738,9 @@
   async function syncProfileMeta() {
     if (!handle || !acct) return;
     const btn = findAccountSwitcherBtn(handle);
-    const img = btn && btn.querySelector('img');
+    const img = (btn && btn.querySelector(AVATAR_IMG_SEL)) ||
+      document.querySelector(`header button ${AVATAR_IMG_SEL}, nav button ${AVATAR_IMG_SEL}`) ||
+      document.querySelector(`nav a[href="/${CSS && CSS.escape ? CSS.escape(handle) : handle}"] ${AVATAR_IMG_SEL}`);
     const src = img && /^https:\/\/pbs\.twimg\.com\//.test(img.src) ? img.src.replace('_normal.', '_bigger.') : null;
     const name = detectDisplayName(handle);
     const needAvatar = !!(src && src !== acct.avatar);
@@ -827,13 +899,30 @@
    * X 原生卡片滚动时从面板下方经过，面板始终在最上层可见。
    */
   function findSearchBar(col) {
-    const form = col.querySelector('form[role="search"]');
+    const form = col.querySelector('form[role="search"]') || col.querySelector('[data-testid="SearchBox_Search_Input"]');
+    if (!form) return null;
     let el = form;
     while (el && el !== col) {
-      if (getComputedStyle(el).position === 'fixed') return el;
+      const pos = getComputedStyle(el).position;
+      if (pos === 'fixed') return el;
+      if (pos === 'sticky') {
+        const r = el.getBoundingClientRect();
+        if (r.height >= 24 && r.height <= 120) return el;
+      }
       el = el.parentElement;
     }
-    return null;
+    // x-web 中搜索框可能为普通流式块（不固定），沿父链找 col 内与其它卡片同级的搜索栏容器
+    let candidate = null;
+    el = form;
+    while (el && el !== col) {
+      const p = el.parentElement;
+      if (p && p.children.length >= 2 && p.getBoundingClientRect().width >= 240) {
+        const r = el.getBoundingClientRect();
+        if (r.height >= 24 && r.height <= 120) candidate = el;
+      }
+      el = p;
+    }
+    return candidate;
   }
 
   function findSidebarColumn() {
@@ -842,12 +931,15 @@
     if (typeof window === 'undefined' || window.innerWidth < 980) return null;
     const primary = document.querySelector('[data-testid="primaryColumn"]');
     const header = document.querySelector('header');
-    const seeds = [...document.querySelectorAll('main form[role="search"], main aside')];
+    const seeds = [...document.querySelectorAll('aside, [role="complementary"], form[role="search"], [data-testid="SearchBox_Search_Input"]')];
     for (const seed of seeds) {
       if ((header && header.contains(seed)) || (primary && primary.contains(seed))) continue;
+      if (seed.closest && seed.closest('nav')) continue;
+      const seedMain = seed.closest && seed.closest('main');
+      if (seedMain && seedMain.getBoundingClientRect().width <= 760) continue;
       let el = seed;
       let best = null;
-      while (el && el.tagName !== 'MAIN' && el !== document.body) {
+      while (el && el.tagName !== 'MAIN' && el !== document.body && el !== document.documentElement) {
         const r = el.getBoundingClientRect();
         if (r.width >= 260 && r.width <= 480 && r.left >= window.innerWidth * 0.5) {
           best = el;
@@ -863,8 +955,11 @@
   function embedTop() {
     const col = findSidebarColumn();
     const bar = col && findSearchBar(col);
-    const bottom = bar ? bar.getBoundingClientRect().bottom : 0;
-    return Math.round(Math.max(0, bottom)) + EMBED_GAP;
+    const pos = bar ? getComputedStyle(bar).position : '';
+    const pinned = pos === 'fixed' || pos === 'sticky';
+    const rawBottom = pinned && bar ? bar.getBoundingClientRect().bottom : 0;
+    const bottom = rawBottom > 0 && rawBottom <= 160 ? rawBottom : 0;
+    return Math.round(bottom) + EMBED_GAP;
   }
 
   /* 吸附位置与最大高度：随搜索框高度、窗口高度变化 */
@@ -897,36 +992,50 @@
       return pos === 'sticky' && d.getBoundingClientRect().width >= 240;
     }) || col;
 
-    // 只匹配顶层卡片（aside / section），避免误匹配卡片内部的 UserCell/trend
-    const cards = stickyRoot.querySelectorAll('aside, section');
+    // 只匹配顶层卡片（aside / section / article），避免误匹配卡片内部的 UserCell/trend
+    const cards = stickyRoot.querySelectorAll('aside, section, article');
     let firstCard = null;
     for (const c of cards) {
-      if (c.getBoundingClientRect().width >= 200) {
+      if (c !== col && c.getBoundingClientRect().width >= 200) {
         firstCard = c;
         break;
       }
     }
-    if (!firstCard) return null;
-
-    // 在 stickyRoot 内部向上找到卡片所在的纵向 flex 列表，把面板插在第一张卡片正上方（搜索框下方）
-    let best = null;
-    let el = firstCard;
-    while (el && el.parentElement && el.parentElement !== col) {
-      const p = el.parentElement;
-      if (stickyRoot !== col && !stickyRoot.contains(p)) break;
-      if (p.children.length >= 2) {
-        const cs = getComputedStyle(p);
-        if (cs.display === 'flex' && cs.flexDirection === 'column' && p.getBoundingClientRect().width >= 240) {
-          best = { container: p, before: el };
+    if (firstCard) {
+      // 在 stickyRoot 内部向上找到卡片所在的纵向 flex 列表，把面板插在第一张卡片正上方（搜索框下方）
+      let best = null;
+      let el = firstCard;
+      while (el && el.parentElement && el.parentElement !== col) {
+        const p = el.parentElement;
+        if (stickyRoot !== col && !stickyRoot.contains(p)) break;
+        if (p.children.length >= 2) {
+          const cs = getComputedStyle(p);
+          if (cs.display === 'flex' && cs.flexDirection === 'column' && p.getBoundingClientRect().width >= 240) {
+            best = { container: p, before: el };
+          }
         }
+        el = p;
       }
-      el = p;
+      if (best) return best;
+      if (firstCard.parentElement && firstCard.parentElement.getBoundingClientRect().width >= 240) {
+        return { container: firstCard.parentElement, before: firstCard };
+      }
     }
-    if (best) return best;
-    if (firstCard.parentElement && firstCard.parentElement.getBoundingClientRect().width >= 240) {
-      return { container: firstCard.parentElement, before: firstCard };
+
+    // x-web 兜底：当 <aside> 内卡片均为纯 div 时，定位纵向容器并在搜索栏后（或首张卡片前）插入
+    const stack = [stickyRoot, ...stickyRoot.querySelectorAll('div')].find((d) => {
+      if (d === host) return false;
+      const cs = getComputedStyle(d);
+      if (cs.display !== 'flex' || cs.flexDirection !== 'column') return false;
+      if (d.getBoundingClientRect().width < 240) return false;
+      return [...d.children].some((ch) => ch !== host && ch.getBoundingClientRect().height >= 24);
+    }) || stickyRoot;
+    const firstChild = [...stack.children].find((ch) => ch !== host && ch.getBoundingClientRect().height >= 24 && ch.getBoundingClientRect().width >= 200);
+    if (!firstChild) return null;
+    if (firstChild.querySelector && firstChild.querySelector('form[role="search"], [data-testid="SearchBox_Search_Input"], input[type="search"]')) {
+      return { container: stack, after: firstChild };
     }
-    return null;
+    return { container: stack, before: firstChild };
   }
 
   function shouldShowOnboardModal() {
@@ -1070,6 +1179,17 @@
         hideTip();
         scheduleSpotlight();
       }, true);
+      shadow.addEventListener('wheel', (ev) => {
+        const sc = ev.target && ev.target.closest && ev.target.closest('.chart-scroll');
+        if (!sc || sc.scrollWidth <= sc.clientWidth) return;
+        if (Math.abs(ev.deltaY) <= Math.abs(ev.deltaX)) return;
+        const prev = sc.scrollLeft;
+        sc.scrollLeft += ev.deltaY;
+        if (sc.scrollLeft !== prev) {
+          ev.preventDefault();
+          hideTip();
+        }
+      }, { passive: false });
       shadow.addEventListener('mousedown', onDragStart);
       shadow.addEventListener('keydown', (ev) => {
         const t = ev.target;
@@ -1198,6 +1318,16 @@
         hideTip();
         ui.exposureModal.chartMetric = v === 'imp' ? 'imp' : 'impV';
         renderExposureModal();
+      } else if (act === 'exp-share') {
+        hideTip();
+        if (window.XP.share) {
+          window.XP.share.open(V.buildModel(acct, settings, Date.now()), {
+            dark: isDark(),
+            exposure: Object.assign({}, ui.exposureModal),
+            onPosted: () => closeExposureModal(),
+            onClose: () => syncScrollLock(),
+          });
+        }
       } else if (act === 'exp-sync') {
         triggerSync('manual');
         renderExposureModal();

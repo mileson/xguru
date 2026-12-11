@@ -2396,3 +2396,408 @@ test('底栏「关注作者」左侧展示带 GitHub Logo 的开源入口及复�
   assert.ok(footEn.includes('GitHub'));
   assert.ok(footEn.includes('fork') && footEn.includes('Star'));
 });
+
+test('收益柱状图采用方案 A：最新一期固定最左、历史倒序向右，4 期及以上锁定左柱并支持全量横向滑动', () => {
+  const now = Date.parse('2026-12-11T04:20:00Z');
+  const daily = {};
+  for (let i = 0; i < 14; i++) {
+    daily[P.isoDay(Date.parse('2026-11-04T00:00:00Z') + i * DAY)] = { imp: 130000, impV: 25860 };
+    daily[P.isoDay(Date.parse('2026-11-18T00:00:00Z') + i * DAY)] = { imp: 150000, impV: 29058 };
+  }
+  for (let i = 0; i < 9; i++) {
+    daily[P.isoDay(Date.parse('2026-12-02T00:00:00Z') + i * DAY)] = { imp: 158444, impV: 29889 };
+  }
+
+  // 1) 3 期（next + 2 past）：使用常规 .chart，顺序为 12.18 -> 12.04 -> 11.20，无 .hist-pill
+  const acct3 = Object.assign(S.emptyAccount('Mileson07'), {
+    daily,
+    ocr: {
+      status: 'enrolled',
+      total: 1969.28,
+      nextPayoutDate: '2026-12-18',
+      payouts: [
+        { date: '2026-12-04', amount: 1041.93 },
+        { date: '2026-11-20', amount: 927.35 },
+      ],
+      progress: [],
+    },
+  });
+  const html3 = V.render(V.buildModel(acct3, Object.assign({}, S.DEFAULT_SETTINGS, { lang: 'zh' }), now), { collapsed: false });
+  assert.ok(html3.includes('<div class="chart">'));
+  assert.ok(!html3.includes('class="chart-split"'));
+  assert.ok(!html3.includes('class="hist-pill"'));
+  const idx1218 = html3.indexOf('<span class="d">12.18</span>');
+  const idx1204 = html3.indexOf('<span class="d">12.04</span>');
+  const idx1120 = html3.indexOf('<span class="d">11.20</span>');
+  assert.ok(idx1218 > 0 && idx1204 > idx1218 && idx1120 > idx1204, 'columns should be ordered 12.18 -> 12.04 -> 11.20');
+
+  // 2) 4 期历史（next + 4 past）：启用 .chart-split 锁定左柱，但 4 期一屏放得下，不显示滑动渐隐和提示胶囊
+  const payouts4 = [0, 1, 2, 3].map((k) => ({
+    date: P.isoDay(Date.parse('2026-12-04T00:00:00Z') - k * 14 * DAY),
+    amount: 900 + k * 25,
+  }));
+  const acct4 = Object.assign(S.emptyAccount('Mileson07'), {
+    daily,
+    ocr: { status: 'enrolled', total: 3750, nextPayoutDate: '2026-12-18', payouts: payouts4, progress: [] },
+  });
+  const html4 = V.render(V.buildModel(acct4, Object.assign({}, S.DEFAULT_SETTINGS, { lang: 'zh' }), now), { collapsed: false });
+  assert.ok(html4.includes('class="chart-split"'));
+  assert.ok(html4.includes('class="chart-pin"'));
+  assert.ok(!html4.includes('class="scroll-fade"'));
+  assert.ok(!html4.includes('class="hist-pill"'));
+
+  // 3) 30 期历史（next + 30 past）：完整渲染全部 30 期（不截断），显示 .scroll-fade 与中英文 .hist-pill
+  const payouts30 = Array.from({ length: 30 }, (_, k) => ({
+    date: P.isoDay(Date.parse('2026-12-04T00:00:00Z') - k * 14 * DAY),
+    amount: 600 + ((k * 73) % 500),
+  }));
+  const acct30 = Object.assign(S.emptyAccount('Mileson07'), {
+    daily,
+    ocr: { status: 'enrolled', total: 24980.4, nextPayoutDate: '2026-12-18', payouts: payouts30, progress: [] },
+  });
+  const html30Zh = V.render(V.buildModel(acct30, Object.assign({}, S.DEFAULT_SETTINGS, { lang: 'zh' }), now), { collapsed: false });
+  assert.ok(html30Zh.includes('class="chart-split"'));
+  assert.ok(html30Zh.includes('class="scroll-fade"'));
+  assert.ok(html30Zh.includes('共 30 期 · 右侧可滑 →'));
+  const slotMatches = html30Zh.match(/class="col past slot-a"/g) || [];
+  assert.equal(slotMatches.length, 30);
+  const pinSection = html30Zh.slice(html30Zh.indexOf('class="chart-pin"'), html30Zh.indexOf('class="chart-scroll-wrap"'));
+  assert.ok(pinSection.includes('<span class="d">12.18</span>') && pinSection.includes('class="so-far"'));
+
+  const html30En = V.render(V.buildModel(acct30, Object.assign({}, S.DEFAULT_SETTINGS, { lang: 'en' }), now), { collapsed: false });
+  assert.ok(html30En.includes('30 payouts · scroll →'));
+});
+
+test('今日与近 7 天曝光明细弹窗渲染分享按钮，并支持 collectExposure / posterMetrics / 8 套模板', () => {
+  const now = Date.parse('2026-12-11T08:30:00Z');
+  const todayDay = '2026-12-11';
+  const daily = {};
+  for (let i = 0; i < 14; i++) {
+    daily[P.isoDay(Date.parse('2026-11-27T00:00:00Z') + i * DAY)] = {
+      imp: 120000 + i * 5000,
+      impV: 24000 + i * 1100,
+    };
+  }
+  const posts = [
+    {
+      id: '901',
+      kind: 'post',
+      text: '惊天羊毛！Grok 竟然免费送 Ultra 会员',
+      createdAt: Date.parse('2026-12-11T02:00:00Z'),
+      impressions: 58200,
+      engagements: 10650,
+      bookmarks: 246,
+    },
+    {
+      id: '902',
+      kind: 'article',
+      text: '一篇深度拆解 AI 独立开发者增长路径的长文',
+      createdAt: Date.parse('2026-12-10T04:00:00Z'),
+      impressions: 51400,
+      engagements: 11660,
+      bookmarks: 974,
+    },
+    {
+      id: '903',
+      kind: 'reply',
+      text: '一条高互动补充回复说明细节',
+      createdAt: Date.parse('2026-12-09T06:00:00Z'),
+      impressions: 18500,
+      engagements: 920,
+      bookmarks: 15,
+    },
+  ];
+  const postSnaps = {
+    '2026-12-09': {
+      openAt: Date.parse('2026-12-09T00:30:00Z'),
+      openSource: 'prev',
+      openFromAt: Date.parse('2026-12-08T23:50:00Z'),
+      lastAt: Date.parse('2026-12-09T23:50:00Z'),
+      open: { '902': 12000, '903': 3000 },
+      last: { '902': 24000, '903': 7000 },
+    },
+    '2026-12-10': {
+      openAt: Date.parse('2026-12-10T00:30:00Z'),
+      openSource: 'prev',
+      openFromAt: Date.parse('2026-12-09T23:50:00Z'),
+      lastAt: Date.parse('2026-12-10T23:50:00Z'),
+      open: { '902': 24000, '903': 7000 },
+      last: { '902': 38000, '903': 11000 },
+    },
+    '2026-12-11': {
+      openAt: Date.parse('2026-12-11T00:10:00Z'),
+      openSource: 'prev',
+      openFromAt: Date.parse('2026-12-10T23:50:00Z'),
+      lastAt: now,
+      open: { '901': 0, '902': 38000, '903': 11000 },
+      last: { '901': 58200, '902': 51400, '903': 18500 },
+    },
+  };
+  const acct = Object.assign(S.emptyAccount('Mileson07'), {
+    displayName: '超级峰',
+    followers: 13919,
+    verifiedFollowers: 3428,
+    daily,
+    recent: { [todayDay]: 82000 },
+    posts,
+    postSnaps,
+    recentHourly: {
+      [todayDay]: [
+        { ts: Date.parse('2026-12-11T01:00:00Z'), imp: 4200 },
+        { ts: Date.parse('2026-12-11T03:00:00Z'), imp: 9600 },
+        { ts: Date.parse('2026-12-11T05:00:00Z'), imp: 18400 },
+        { ts: Date.parse('2026-12-11T07:00:00Z'), imp: 12100 },
+      ],
+    },
+    todayTrace: {
+      [todayDay]: [
+        { ts: Date.parse('2026-12-11T02:00:00Z'), total: 14000 },
+        { ts: Date.parse('2026-12-11T08:00:00Z'), total: 82000 },
+      ],
+    },
+  });
+
+  try {
+    // 1) 弹窗 HTML 含分享图片按钮（中英文 × 今日/近7天）
+    const mZh = V.buildModel(acct, Object.assign({}, S.DEFAULT_SETTINGS, { lang: 'zh' }), now);
+    const modalTodayZh = V.renderExposureModal(mZh, { scope: 'today', kind: 'all', page: 1 });
+    assert.ok(modalTodayZh.includes('data-act="exp-share"'));
+    assert.ok(modalTodayZh.includes('分享图片'));
+    const modal7dZh = V.renderExposureModal(mZh, { scope: '7d', kind: 'all', mode: 'delta', page: 1, chartMetric: 'impV' });
+    assert.ok(modal7dZh.includes('data-act="exp-share"'));
+    assert.ok(modal7dZh.includes('分享图片'));
+
+    const mEn = V.buildModel(acct, Object.assign({}, S.DEFAULT_SETTINGS, { lang: 'en' }), now);
+    const modalTodayEn = V.renderExposureModal(mEn, { scope: 'today', kind: 'all', page: 1 });
+    assert.ok(modalTodayEn.includes('data-act="exp-share"'));
+    assert.ok(modalTodayEn.includes('<span>Share</span>'));
+
+    // 2) collectExposure: 今日（含官方小时走势 + 类型筛选 + 空图表/trace 回退）
+    const expToday = Share.collectExposure(mZh, { scope: 'today', kind: 'all' });
+    assert.equal(expToday.cardType, 'exposure');
+    assert.equal(expToday.scope, 'today');
+    assert.equal(expToday.displayName, '超级峰');
+    assert.equal(expToday.chart.mode, 'hourly');
+    assert.equal(expToday.chart.title, '今日增长趋势');
+    assert.equal(expToday.chart.cap, '');
+    assert.equal(expToday.chart.points.length, 4);
+    assert.ok(expToday.items.length >= 2 && expToday.items.length <= 5);
+    assert.equal(expToday.stats.length, 3);
+    assert.equal(expToday.stats[1][0], '今日总曝光');
+    const pmToday = Share.posterMetrics(expToday);
+    assert.equal(pmToday.isExposure, true);
+    assert.equal(pmToday.hasChart, true);
+    assert.equal(pmToday.ch, 690);
+    assert.ok(pmToday.height > 1200);
+
+    const expTodayPostOnly = Share.collectExposure(mZh, { scope: 'today', kind: 'post' });
+    assert.ok(expTodayPostOnly.items.every((it) => it.kind === 'post'));
+
+    const mTraceOnly = Object.assign({}, mZh, { todayHourly: [] });
+    const expTrace = Share.collectExposure(mTraceOnly, { scope: 'today', kind: 'all' });
+    assert.equal(expTrace.chart.mode, 'trace');
+    assert.equal(expTrace.chart.title, '今日增长趋势');
+    assert.equal(expTrace.chart.cap, '');
+
+    const mNoChart = Object.assign({}, mZh, { todayHourly: [], todayTrace: [], daily7: [], exposure: { today: { day: todayDay, items: [], trackedSum: 0, replyDelta: 0, counts: { all: 0, post: 0, article: 0, reply: 0 } }, range7: { published: { items: [], sum: 0, counts: { all: 0, post: 0, article: 0, reply: 0 } }, delta: { items: [], sum: 0, coveredDays: 0, counts: { all: 0, post: 0, article: 0, reply: 0 } } } } });
+    const pmCompact = Share.posterMetrics(Share.collectExposure(mNoChart, { scope: 'today', kind: 'all' }));
+    assert.equal(pmCompact.hasChart, false);
+    assert.equal(pmCompact.ch, 410);
+    assert.equal(pmCompact.items.length, 0);
+
+    // 3) collectExposure: 近 7 天（delta vs published、impV vs imp）
+    const exp7dDelta = Share.collectExposure(mZh, { scope: '7d', mode: 'delta', kind: 'all', chartMetric: 'impV' });
+    assert.equal(exp7dDelta.scope, '7d');
+    assert.ok(exp7dDelta.scopeBadge.includes(' ～ '));
+    assert.equal(exp7dDelta.isDelta, true);
+    assert.equal(exp7dDelta.chart.mode, 'daily7');
+    assert.equal(exp7dDelta.chart.metric, 'impV');
+    assert.equal(exp7dDelta.chart.points.length, 7);
+    assert.ok(exp7dDelta.items.length > 0 && exp7dDelta.items[0].isDelta);
+
+    const exp7dPub = Share.collectExposure(mZh, { scope: '7d', mode: 'published', kind: 'article', chartMetric: 'imp' });
+    assert.equal(exp7dPub.isDelta, false);
+    assert.equal(exp7dPub.chart.metric, 'imp');
+    assert.ok(exp7dPub.items.every((it) => it.kind === 'article'));
+
+    // 4) 8 套情绪文案模板（中英文 × 今日/近7天 × 完整与缺省字段）
+    const xLen = (txt) => txt.slice(0, txt.lastIndexOf('\n') + 1).length + 23;
+    const allIds = ['shock', 'flex', 'humble', 'milestone', 'omg', 'mindblown', 'speechless', 'hype'];
+    const verifyTpls = (d, brand, isEn) => {
+      const list = Share.postTemplates(d);
+      assert.deepEqual(list.map((t) => t.id), allIds);
+      list.forEach((tpl) => {
+        assert.equal(tpl.iconPath, `icons/mood-${tpl.id}.png`);
+        const parts = tpl.text.split('\n\n');
+        assert.equal(parts.length, 2, `template ${tpl.id} should have 2 paragraphs`);
+        assert.ok(!parts[0].includes(brand), `template ${tpl.id} paragraph 1 should not mention ${brand}`);
+        assert.ok(parts[1].includes(brand), `template ${tpl.id} paragraph 2 should mention ${brand}`);
+        assert.ok(parts[1].includes('https://chromewebstore.google.com/detail/'));
+        assert.ok(!tpl.text.includes('—'), `template ${tpl.id} should not contain em-dash`);
+        assert.ok(!/undefined|NaN/.test(tpl.text), `template ${tpl.id} should not leak undefined/NaN`);
+        const bodyNoUrl = tpl.text.slice(0, tpl.text.lastIndexOf('\n'));
+        assert.ok(!bodyNoUrl.includes('：'), `template ${tpl.id} should not contain fullwidth colon`);
+        if (isEn) {
+          assert.ok(!/[\u4e00-\u9fa5]/.test(tpl.text), `EN template ${tpl.id} should not contain Chinese`);
+          assert.ok(xLen(tpl.text) <= 280, `EN template ${tpl.id} length ${xLen(tpl.text)} exceeds 280`);
+        }
+      });
+    };
+
+    V.setLang('zh');
+    verifyTpls(expToday, '蓝V大神', false);
+    verifyTpls(exp7dDelta, '蓝V大神', false);
+    verifyTpls(Share.collectExposure(mNoChart, { scope: 'today', kind: 'all' }), '蓝V大神', false);
+    verifyTpls(Share.collectExposure(mNoChart, { scope: '7d', kind: 'all' }), '蓝V大神', false);
+
+    V.setLang('en');
+    const expTodayEn = Share.collectExposure(mEn, { scope: 'today', kind: 'all' });
+    const exp7dEn = Share.collectExposure(mEn, { scope: '7d', mode: 'delta', kind: 'all', chartMetric: 'impV' });
+    verifyTpls(expTodayEn, 'XGuru', true);
+    verifyTpls(exp7dEn, 'XGuru', true);
+    const mNoChartEn = Object.assign({}, mNoChart, { lang: 'en' });
+    verifyTpls(Share.collectExposure(mNoChartEn, { scope: 'today', kind: 'all' }), 'XGuru', true);
+    verifyTpls(Share.collectExposure(mNoChartEn, { scope: '7d', kind: 'all' }), 'XGuru', true);
+  } finally {
+    V.setLang('zh');
+  }
+});
+
+test('net-tap.js 修复 mainReady 竞态（xguru:tap-ready 握手 + 空队列超时兜底）、x-web viewerProfile 脱敏提取与文章模板直重放', async () => {
+  const vm = require('node:vm');
+  const netTapCode = fs.readFileSync(path.join(__dirname, '..', 'src', 'page', 'net-tap.js'), 'utf8');
+
+  const createSandbox = (opts = {}) => {
+    const posted = [];
+    const listeners = [];
+    const timeouts = [];
+    const fetchCalls = [];
+    const fakeWin = {
+      location: { origin: 'https://x.com', pathname: '/home', href: 'https://x.com/home' },
+      document: { cookie: 'ct0=test_ct0_token;' },
+      history: { pushState: () => {}, replaceState: () => {} },
+      performance: { getEntriesByType: () => [] },
+      Request: function FakeRequest() {},
+      Headers: class FakeHeaders {
+        constructor(init = {}) { this.map = new Map(Object.entries(init)); }
+        get(k) { return this.map.get(k); }
+        forEach(cb) { this.map.forEach((v, k) => cb(v, k)); }
+      },
+      XMLHttpRequest: { prototype: { open() {}, setRequestHeader() {}, send() {} } },
+      webpackChunk_twitter_responsive_web: opts.hasWebpack ? [] : undefined,
+      addEventListener(type, fn) { if (type === 'message') listeners.push(fn); },
+      postMessage(msg, target) {
+        posted.push({ msg, target });
+        // 如果测试模拟了 main.js 已先就绪并在收到 xguru:tap-ready 后立即回复 xguru:ready
+        if (opts.autoAckReady && msg && msg.source === 'xguru:tap-ready') {
+          for (const fn of listeners) fn({ source: fakeWin, data: { source: 'xguru:ready' } });
+        }
+      },
+      fetch: opts.fetchImpl || (async (url, init) => {
+        fetchCalls.push({ url, init });
+        return {
+          ok: true,
+          status: 200,
+          headers: new fakeWin.Headers(),
+          clone() { return this; },
+          async text() {
+            if (String(url).includes('ViewerQuery')) {
+              return JSON.stringify({
+                data: {
+                  viewer_v2: {
+                    user_results: {
+                      result: {
+                        core: { screenName: 'linhan_dev', name: 'Linhan' },
+                        avatar: { imageUrl: 'https://pbs.twimg.com/profile_images/123/abc_normal.jpg' },
+                        email: 'secret@example.com',
+                        phone_number: '13800138000',
+                      },
+                    },
+                  },
+                },
+              });
+            }
+            if (String(url).includes('UserArticlesTweets')) {
+              return JSON.stringify({
+                data: { user: { result: { timeline: { timeline: { instructions: [{ entries: [] }] } } } } },
+              });
+            }
+            return '{}';
+          },
+        };
+      }),
+    };
+    fakeWin.window = fakeWin;
+    const ctx = vm.createContext({
+      window: fakeWin,
+      document: fakeWin.document,
+      history: fakeWin.history,
+      location: fakeWin.location,
+      performance: fakeWin.performance,
+      Request: fakeWin.Request,
+      Headers: fakeWin.Headers,
+      XMLHttpRequest: fakeWin.XMLHttpRequest,
+      URL,
+      URLSearchParams,
+      btoa: (s) => Buffer.from(s, 'binary').toString('base64'),
+      setTimeout: (fn, ms) => { timeouts.push({ fn, ms }); return timeouts.length; },
+      clearTimeout: () => {},
+    });
+    vm.runInContext(netTapCode, ctx);
+    return { fakeWin, posted, listeners, timeouts, fetchCalls };
+  };
+
+  // 1) main.js 比 net-tap.js 更早加载时，net-tap 主动发 xguru:tap-ready，收到 xguru:ready 后立即解锁转发并提取 x-web ViewerQuery
+  const s1 = createSandbox({ autoAckReady: true, hasWebpack: false });
+  assert.ok(s1.posted.some((p) => p.msg && p.msg.source === 'xguru:tap-ready'), 'should emit xguru:tap-ready');
+  await s1.fakeWin.fetch('https://api.x.com/graphql/qid1/ViewerQuery', { method: 'GET' });
+  await new Promise((r) => setTimeout(r, 10));
+  const viewerMsg = s1.posted.find((p) => p.msg && p.msg.source === 'xguru:capture' && p.msg.op === 'viewerProfile');
+  assert.ok(viewerMsg, 'should immediately post viewerProfile after tap-ready handshake');
+  const parsedViewer = JSON.parse(viewerMsg.msg.body);
+  assert.deepEqual(parsedViewer, {
+    screen_name: 'linhan_dev',
+    name: 'Linhan',
+    avatar: 'https://pbs.twimg.com/profile_images/123/abc_normal.jpg',
+  });
+  assert.ok(!viewerMsg.msg.body.includes('secret@example.com'));
+  assert.ok(!viewerMsg.msg.body.includes('13800138000'));
+
+  // 2) 即使从未收到 xguru:ready 且前 2 秒 earlyQueue 为空，超时兜底仍须将 mainReady 置 true 并正常转发后续请求
+  const s2 = createSandbox({
+    autoAckReady: false,
+    hasWebpack: false,
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      headers: new Map(),
+      clone() { return this; },
+      async text() { return JSON.stringify({ screen_name: 'linhan_dev' }); },
+    }),
+  });
+  assert.ok(s2.timeouts.length >= 1 && s2.timeouts[0].ms === 2000);
+  s2.timeouts[0].fn(); // 在 earlyQueue 为空时触发兜底定时器
+  await s2.fakeWin.fetch('https://x.com/i/api/1.1/account/settings.json', { method: 'GET' });
+  await new Promise((r) => setTimeout(r, 10));
+  const settingsAfterTimeout = s2.posted.find((p) => p.msg && p.msg.source === 'xguru:capture' && p.msg.op === 'accountSettings');
+  assert.ok(settingsAfterTimeout, 'capture after empty-queue timeout should flush immediately');
+  assert.equal(JSON.parse(settingsAfterTimeout.msg.body).screen_name, 'linhan_dev');
+
+  // 3) x-web 无 webpack 时，FETCH_ARTICLES_REQ 优先使用已捕获的 tpl，没有 tpl 与 webpack 时返回 x_web_no_op（不伪报 no_webpack_op）
+  const s4 = createSandbox({ autoAckReady: true, hasWebpack: false });
+  for (const fn of s4.listeners) {
+    await fn({
+      source: s4.fakeWin,
+      data: { source: 'xguru:fetch-articles', userId: '12345', auth: 'Bearer tok', tpl: { url: 'https://api.x.com/graphql/qid2/UserArticlesTweets', method: 'GET', headers: {} } },
+    });
+  }
+  const tplDone = s4.posted.find((p) => p.msg && p.msg.source === 'xguru:fetch-articles-done');
+  assert.ok(tplDone && tplDone.msg.ok === true, 'should replay captured tpl directly on x-web');
+
+  const s5 = createSandbox({ autoAckReady: true, hasWebpack: false });
+  for (const fn of s5.listeners) {
+    await fn({ source: s5.fakeWin, data: { source: 'xguru:fetch-articles', userId: '12345', auth: 'Bearer tok' } });
+  }
+  const noOpDone = s5.posted.find((p) => p.msg && p.msg.source === 'xguru:fetch-articles-done');
+  assert.ok(noOpDone && noOpDone.msg.ok === false && noOpDone.msg.reason === 'x_web_no_op');
+});

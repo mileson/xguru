@@ -70,12 +70,515 @@
     };
   }
 
+  function fmtHour(ms) {
+    if (!ms || !Number.isFinite(ms)) return '—';
+    const d = new Date(ms);
+    return `${String(d.getHours()).padStart(2, '0')}:00`;
+  }
+  function fmtHM(ms) {
+    if (!ms || !Number.isFinite(ms)) return '—';
+    const d = new Date(ms);
+    return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+  }
+  function niceMax(v) {
+    if (!Number.isFinite(v) || v <= 0) return 10;
+    const exp = Math.pow(10, Math.floor(Math.log10(v)));
+    for (const s of [1, 1.2, 1.6, 2, 2.4, 3, 4, 5, 6, 8, 10]) {
+      if (s * exp >= v) return s * exp;
+    }
+    return 10 * exp;
+  }
+  function deriveHourlyFromTrace(trace) {
+    if (!trace || trace.length < 4) return [];
+    const byHour = new Map();
+    for (const pt of trace) {
+      const hTs = Math.floor(pt.ts / 3600000) * 3600000;
+      byHour.set(hTs, pt.total);
+    }
+    const hours = [...byHour.keys()].sort((a, b) => a - b);
+    if (hours.length < 4) return [];
+    const out = [];
+    for (let i = 1; i < hours.length; i++) {
+      const imp = Math.max(0, byHour.get(hours[i]) - byHour.get(hours[i - 1]));
+      out.push({ ts: hours[i], imp });
+    }
+    return out;
+  }
+
+  function collectExposure(m, state) {
+    const V_ = V();
+    if (m && m.lang && typeof V_.setLang === 'function') V_.setLang(m.lang);
+    const st = state || {};
+    const scope = st.scope === 'today' ? 'today' : '7d';
+    const kind = st.kind === 'post' || st.kind === 'article' || st.kind === 'reply' ? st.kind : 'all';
+    const expAll = (m && m.exposure) || {};
+    const verifiedFollowers = m.verifiedFollowers != null
+      ? m.verifiedFollowers
+      : (m.progress && m.progress.followers && m.progress.followers.current != null ? m.progress.followers.current : null);
+    const base = {
+      cardType: 'exposure',
+      scope,
+      kind,
+      handle: m.handle,
+      displayName: m.displayName || null,
+      avatar: m.avatar,
+      followers: m.followers != null ? m.followers : null,
+      verifiedFollowers,
+      now: m.now,
+    };
+
+    if (scope === 'today') {
+      const exp = expAll.today || { day: null, items: [], trackedSum: 0, replyDelta: 0, counts: { all: 0, post: 0, article: 0, reply: 0 } };
+      const day = exp.day || (m.today && m.today.date) || null;
+      const liveTotal = m.today && m.today.total != null ? m.today.total : null;
+      const estVerified = m.today && m.today.estVerified != null ? m.today.estVerified : null;
+      const changePct = m.today && m.today.changePct != null ? m.today.changePct : null;
+      const share = m.today && m.today.share != null ? m.today.share : null;
+      const trackedSum = exp.trackedSum || 0;
+      const untracked = liveTotal != null ? Math.max(0, liveTotal - trackedSum) : 0;
+      const itemCount = (exp.counts && exp.counts.all) || 0;
+
+      const officialH = m.todayHourly && m.todayHourly.length >= 3 ? m.todayHourly : null;
+      const derivedH = !officialH ? deriveHourlyFromTrace(m.todayTrace) : null;
+      const hours = officialH || (derivedH && derivedH.length >= 3 ? derivedH : null);
+      let chart = null;
+      if (hours) {
+        chart = {
+          mode: 'hourly',
+          title: L('今日增长趋势', "Today's growth trend"),
+          cap: '',
+          zoom: false,
+          points: hours.map((h) => ({ val: h.imp || 0, label: fmtHour(h.ts) })),
+        };
+      } else if (m.todayTrace && m.todayTrace.length >= 2) {
+        const rawTrace = m.todayTrace;
+        let trace = rawTrace;
+        if (rawTrace.length > 24) {
+          trace = [];
+          for (let i = 0; i < 23; i++) trace.push(rawTrace[Math.round((i / 23) * (rawTrace.length - 1))]);
+          trace.push(rawTrace[rawTrace.length - 1]);
+        }
+        chart = {
+          mode: 'trace',
+          title: L('今日增长趋势', "Today's growth trend"),
+          cap: '',
+          zoom: true,
+          points: trace.map((pt) => ({ val: pt.total || 0, label: fmtHM(pt.ts) })),
+        };
+      }
+
+      const rawItems = exp.items || [];
+      const filtered = kind === 'all' ? rawItems : rawItems.filter((x) => x.kind === kind);
+      const items = filtered.slice(0, 5).map((item) => ({
+        text: item.text,
+        kind: item.kind || 'post',
+        value: item.delta || 0,
+        total: item.impressions || 0,
+        isDelta: true,
+        rate: item.rate || 0,
+      }));
+
+      const stats = [
+        [L('蓝V曝光（估算）', 'Est. verified'), estVerified != null ? V_.fmtCount(estVerified) : '—', BLUE],
+        [L('今日总曝光', "Today's views"), '+' + V_.fmtCount(trackedSum), INK, L(`${itemCount} 篇`, `${itemCount} posts`), true],
+        changePct != null
+          ? [L('较昨日同期', 'vs yesterday'), `${changePct >= 0 ? '+' : ''}${Math.round(changePct * 100)}%`, changePct >= 0 ? '#00a36c' : '#e0245e']
+          : share != null
+            ? [L('蓝V占比', 'Verified share'), `${Math.round(share * 100)}%`, INK]
+            : [L('未归因曝光', 'Unattributed'), V_.fmtCount(untracked), MUTE],
+      ];
+
+      return Object.assign(base, {
+        day,
+        scopeBadge: day ? L(`今日曝光 · ${V_.fmtDay(day)}`, `Today · ${V_.fmtDay(day)}`) : L('今日曝光明细', "Today's views"),
+        heroLabel: L('今日实时总曝光', 'Today live total views'),
+        heroValue: liveTotal != null ? liveTotal : trackedSum,
+        heroHasValue: liveTotal != null || trackedSum > 0,
+        heroDeltaPct: changePct,
+        estVerified,
+        trackedSum,
+        itemCount,
+        share,
+        isDelta: true,
+        chart,
+        items,
+        stats,
+      });
+    }
+
+    const r7 = expAll.range7 || {
+      days: 7,
+      published: { items: [], sum: 0, counts: { all: 0, post: 0, article: 0, reply: 0 } },
+      delta: { items: [], sum: 0, coveredDays: 0, counts: { all: 0, post: 0, article: 0, reply: 0 } },
+    };
+    const mode = st.mode === 'delta' || st.mode === 'published' ? st.mode : (r7.delta && r7.delta.coveredDays >= 7 ? 'delta' : 'published');
+    const isDelta = mode === 'delta';
+    const chartMetric = st.chartMetric === 'imp' ? 'imp' : 'impV';
+    const active = (isDelta ? r7.delta : r7.published) || { items: [], sum: 0, counts: { all: 0, post: 0, article: 0, reply: 0 } };
+    const days = m.daily7 || [];
+    const dateRange = days.length >= 2
+      ? L(`${V_.fmtDay(days[0].date)} ～ ${V_.fmtDay(days[days.length - 1].date)}`, `${V_.fmtDay(days[0].date)} ~ ${V_.fmtDay(days[days.length - 1].date)}`)
+      : '';
+    const total7d = m.trendTotal && m.trendTotal.sum != null ? m.trendTotal.sum : null;
+    const verified7d = m.trend && m.trend.sum != null ? m.trend.sum : null;
+    const share7d = total7d > 0 && verified7d != null ? verified7d / total7d : null;
+    const changePct = (m.trendTotal && m.trendTotal.changePct != null)
+      ? m.trendTotal.changePct
+      : (m.trend && m.trend.changePct != null ? m.trend.changePct : null);
+    const chart = days.length >= 2
+      ? {
+          mode: 'daily7',
+          metric: chartMetric,
+          title: L('近 7 天每日走势', 'Daily trend (7d)'),
+          cap: chartMetric === 'imp' ? L('总曝光 · 每日', 'Total views · daily') : L('蓝V曝光 · 每日', 'Verified views · daily'),
+          zoom: false,
+          points: days.map((pt) => ({ val: pt[chartMetric] || 0, label: V_.fmtDay(pt.date) })),
+        }
+      : null;
+
+    const rawItems = active.items || [];
+    const filtered = kind === 'all' ? rawItems : rawItems.filter((x) => x.kind === kind);
+    const items = filtered.slice(0, 5).map((item) => ({
+      text: item.text,
+      kind: item.kind || 'post',
+      value: isDelta ? (item.delta || 0) : (item.impressions || 0),
+      total: item.impressions || 0,
+      isDelta,
+      rate: item.rate || 0,
+    }));
+
+    const itemCount = (active.counts && active.counts.all) || 0;
+    const ratio = share7d != null ? share7d / 0.1 : null;
+    const stats = [
+      [L('近 7 天蓝V曝光', 'Verified views'), verified7d != null ? V_.fmtCount(verified7d) : '—', BLUE],
+      [
+        L('蓝V占比', 'Verified share'),
+        share7d != null ? `${Math.round(share7d * 100)}%` : '—',
+        INK,
+        ratio != null ? `×${ratio.toFixed(1)}` : '',
+        ratio != null && ratio < 1,
+      ],
+      [
+        isDelta ? L('追踪新增合计', 'Tracked gains') : L('7天发布总曝光', 'Published total'),
+        (isDelta ? '+' : '') + V_.fmtCount(active.sum || 0),
+        INK,
+        L(`${itemCount} 篇`, `${itemCount} items`),
+        true,
+      ],
+    ];
+
+    return Object.assign(base, {
+      scopeBadge: dateRange ? L(`近 7 天 · ${dateRange}`, `Last 7d · ${dateRange}`) : L('近 7 天曝光明细', 'Last 7 days views'),
+      heroLabel: total7d != null ? L('近 7 天总曝光', 'Total views · last 7 days') : L('近 7 天蓝V曝光', 'Verified views · last 7 days'),
+      heroValue: total7d != null ? total7d : (verified7d != null ? verified7d : 0),
+      heroHasValue: total7d != null || verified7d != null,
+      heroDeltaPct: changePct,
+      total7d,
+      verified7d,
+      share7d,
+      activeSum: active.sum || 0,
+      itemCount,
+      mode,
+      isDelta,
+      chartMetric,
+      dateRange,
+      chart,
+      items,
+      stats,
+    });
+  }
+
+  function exposureTemplates(d, url, joinEn, cap) {
+    const V_ = V();
+    const isToday = d.scope === 'today';
+    const hasHero = !!d.heroHasValue && d.heroValue != null && Number.isFinite(d.heroValue) && d.heroValue > 0;
+    const hero = hasHero ? V_.fmtCount(d.heroValue) : null;
+    const verifiedNum = isToday ? d.estVerified : d.verified7d;
+    const hasVerified = verifiedNum != null && Number.isFinite(verifiedNum) && verifiedNum > 0;
+    const verified = hasVerified ? V_.fmtCount(verifiedNum) : null;
+    const topItem = Array.isArray(d.items) && d.items.length ? d.items[0] : null;
+    const hasTop = !!(topItem && topItem.value > 0);
+    const topVal = hasTop ? `${topItem.isDelta ? '+' : ''}${V_.fmtCount(topItem.value)}` : null;
+    const count = d.itemCount > 0 ? d.itemCount : null;
+
+    const zhParts = (leadTotal, leadVerified, leadTop, leadCount) => {
+      const arr = [];
+      if (hero) arr.push(leadTotal(hero));
+      if (verified) arr.push(leadVerified(verified));
+      if (topVal) arr.push(leadTop(topVal));
+      else if (count) arr.push(leadCount(count));
+      return arr;
+    };
+    const enParts = (leadTotal, leadVerified, leadTop) => {
+      const arr = [];
+      if (hero) arr.push(leadTotal(hero));
+      if (verified) arr.push(leadVerified(verified));
+      if (!verified && topVal) arr.push(leadTop(topVal));
+      return arr;
+    };
+
+    const specs = isToday
+      ? [
+          {
+            id: 'shock',
+            zhLabel: '天塌了体',
+            enLabel: 'Plot twist',
+            zhLine: (() => {
+              const p = zhParts((v) => `实时总曝光已经冲到 ${v}`, (v) => `蓝V曝光也有 ${v}`, (v) => `单条最高贡献了 ${v}`, (c) => `已经跑出 ${c} 篇有曝光的内容`);
+              return p.length ? `😭 天塌了，刚看了眼今天的 X 曝光明细，${p.join('，')}。` : '😭 天塌了，刚看了眼今天的 X 实时曝光明细。';
+            })(),
+            enLine: (() => {
+              const p = enParts((v) => `${v} live views`, (v) => `~${v} verified`, (v) => `${v} from my top post`);
+              return p.length ? `😭 No way, today's X views hit ${joinEn(p)}.` : "😭 No way, just checked today's live X views breakdown.";
+            })(),
+            zhCta: '如果你也想随时看清今天每条帖子的实时曝光贡献，可以装个蓝V大神试试',
+            enCta: 'Want to see which posts drive your daily views live on X? Try XGuru',
+          },
+          {
+            id: 'flex',
+            zhLabel: '直接晒数',
+            enLabel: 'Straight flex',
+            zhLine: (() => {
+              const p = zhParts((v) => `今日总曝光 ${v}`, (v) => `其中蓝V曝光约 ${v}`, (v) => `单条最高新增 ${v}`, (c) => `共追踪到 ${c} 篇贡献曝光的内容`);
+              return p.length ? `晒一下今天的 X 实时曝光数据，${p.join('，')}。` : '晒一下今天的 X 实时曝光明细。';
+            })(),
+            enLine: (() => {
+              const p = enParts((v) => `${v} total views`, (v) => `~${v} verified`, (v) => `${v} on the top post`);
+              return p.length ? `Sharing today's live X views. ${cap(joinEn(p))}.` : "Sharing today's live X views breakdown.";
+            })(),
+            zhCta: '想直观查看每天到底哪条帖子最能打的话，可以装个蓝V大神试试',
+            enCta: 'Track your own daily views breakdown and top contributors with XGuru',
+          },
+          {
+            id: 'humble',
+            zhLabel: '轻松凡尔赛',
+            enLabel: 'Humblebrag',
+            zhLine: (() => {
+              const p = zhParts((v) => `总曝光不知不觉到了 ${v}`, (v) => `蓝V曝光约 ${v}`, (v) => `跑得最好的一条拿了 ${v}`, (c) => `已经有 ${c} 篇都在持续出曝光`);
+              return p.length ? `今天也就是在 X 上随手发了几条，刚看一眼曝光明细，${p.join('，')}。` : '今天也就是在 X 上随手发了几条，刚看了一眼实时曝光分布还挺稳。';
+            })(),
+            enLine: (() => {
+              const p = enParts((v) => `${v} live views`, (v) => `~${v} verified`, (v) => `${v} on one post`);
+              return p.length ? `Posted casually on X today and somehow reached ${joinEn(p)}.` : "Posted casually on X today and the live views breakdown surprised me.";
+            })(),
+            zhCta: '平时发完也想顺手拆一下单条贡献的话，也可以装个蓝V大神试试',
+            enCta: 'Curious which posts bring in your daily views? Install XGuru to check',
+          },
+          {
+            id: 'milestone',
+            zhLabel: '阶段打卡',
+            enLabel: 'Milestone',
+            zhLine: (() => {
+              const p = zhParts((v) => `实时总曝光 ${v}`, (v) => `蓝V曝光约 ${v}`, (v) => `榜首单条贡献 ${v}`, (c) => `${c} 篇内容贡献曝光`);
+              return p.length ? `今日 X 创作曝光小打卡，${p.join('，')}，继续稳定输出。` : '今日 X 创作曝光小打卡，继续保持日常稳定更新。';
+            })(),
+            enLine: (() => {
+              const p = enParts((v) => `${v} views today`, (v) => `~${v} verified`, (v) => `${v} top gain`);
+              return p.length ? `Quick X check-in. Sitting at ${joinEn(p)} today.` : "Quick X check-in. Tracking today's live views.";
+            })(),
+            zhCta: '也在认真日更、想盯着每天曝光明细复盘的朋友，可以装个蓝V大神试试',
+            enCta: 'Building daily on X and want per-post view breakdowns? Try XGuru',
+          },
+          {
+            id: 'omg',
+            zhLabel: '太夸张了',
+            enLabel: 'Unbelievable',
+            zhLine: (() => {
+              const p = zhParts((v) => `总曝光直接冲到 ${v}`, (v) => `蓝V曝光也有 ${v}`, (v) => `最爆那条一条就贡献了 ${v}`, (c) => `足足 ${c} 篇都在拉增量`);
+              return p.length ? `😱 太夸张了，刚点开今天的 X 曝光明细，${p.join('，')}。` : '😱 太夸张了，刚点开今天的 X 曝光明细吓一跳。';
+            })(),
+            enLine: (() => {
+              const p = enParts((v) => `${v} views today`, (v) => `~${v} verified`, (v) => `${v} from one post`);
+              return p.length ? `😱 Wild numbers. Opened today's breakdown and saw ${joinEn(p)}.` : "😱 Wild numbers in today's X views breakdown.";
+            })(),
+            zhCta: '如果你也想实时看清每天每小时的曝光起伏和贡献榜，抓紧装个蓝V大神试试',
+            enCta: 'Want live hourly curves and top contributor stats on X? Try XGuru',
+          },
+          {
+            id: 'mindblown',
+            zhLabel: '我惊呆了',
+            enLabel: 'Mind blown',
+            zhLine: (() => {
+              const p = zhParts((v) => `今日实时总曝光 ${v}`, (v) => `蓝V曝光约 ${v}`, (v) => `榜首单条直接贡献 ${v}`, (c) => `一共有 ${c} 篇都在持续放量`);
+              return p.length ? `🤯 我惊呆了，不拆不知道今天哪条在拉流量，${p.join('，')}。` : '🤯 我惊呆了，拆完今天每条帖子的实时曝光变化才看明白流量从哪来。';
+            })(),
+            enLine: (() => {
+              const p = enParts((v) => `${v} views`, (v) => `~${v} verified`, (v) => `${v} top gain`);
+              return p.length ? `🤯 Mind blown breaking down today's X traffic. ${cap(joinEn(p))}.` : "🤯 Mind blown seeing where today's X traffic actually came from.";
+            })(),
+            zhCta: '想看清每天的流量到底是谁带起来的，也可以装个蓝V大神试试',
+            enCta: 'See which exact posts drive your live X views with XGuru',
+          },
+          {
+            id: 'speechless',
+            zhLabel: '绝了体',
+            enLabel: 'No kidding',
+            zhLine: (() => {
+              const p = zhParts((v) => `实时总曝光到了 ${v}`, (v) => `蓝V曝光约 ${v}`, (v) => `单条最高贡献 ${v}`, (c) => `${c} 篇都在稳稳涨曝光`);
+              return p.length ? `😅 绝了，本来只是随便看看今天的 X 曝光明细，结果发现 ${p.join('，')}。` : '😅 绝了，没想到今天的 X 曝光曲线走得这么稳。';
+            })(),
+            enLine: (() => {
+              const p = enParts((v) => `${v} views`, (v) => `~${v} verified`, (v) => `${v} top post`);
+              return p.length ? `😅 Did not expect today's X views to climb like this. ${cap(joinEn(p))}.` : "😅 Did not expect today's X views curve to move like this.";
+            })(),
+            zhCta: '如果你也想顺手复盘每天的单条曝光明细，也可以装个蓝V大神试试',
+            enCta: 'If you want an easy view breakdown right on X, give XGuru a try',
+          },
+          {
+            id: 'hype',
+            zhLabel: '冲起来',
+            enLabel: "Let's go",
+            zhLine: (() => {
+              const p = zhParts((v) => `实时总曝光 ${v}`, (v) => `蓝V曝光约 ${v}`, (v) => `单条最高 ${v}`, (c) => `${c} 篇同步涨量`);
+              return p.length ? `🔥 这波流量起来了，今天 X 曝光直接起飞，${p.join('，')}，继续冲！` : '🔥 这波流量起来了，今天 X 实时曝光走势拉满，继续冲！';
+            })(),
+            enLine: (() => {
+              const p = enParts((v) => `${v} views today`, (v) => `~${v} verified`, (v) => `${v} top gain`);
+              return p.length ? `🔥 Momentum is kicking in. Hit ${joinEn(p)} on X today!` : "🔥 Today's live X views curve is picking up fast!";
+            })(),
+            zhCta: '正在冲击高曝光和内容奖励的朋友，想实时盯盘复盘的话，可以装个蓝V大神试试',
+            enCta: 'Chasing higher reach on X? Track your daily breakdown live with XGuru',
+          },
+        ]
+      : [
+          {
+            id: 'shock',
+            zhLabel: '天塌了体',
+            enLabel: 'Plot twist',
+            zhLine: (() => {
+              const p = zhParts((v) => `近 7 天总曝光冲到 ${v}`, (v) => `蓝V曝光 ${v}`, (v) => `最猛一条直接拿了 ${v}`, (c) => `共有 ${c} 篇内容贡献曝光`);
+              return p.length ? `😭 天塌了，刚拉了下近 7 天的 X 曝光明细，${p.join('，')}。` : '😭 天塌了，刚看了眼近 7 天的 X 曝光明细。';
+            })(),
+            enLine: (() => {
+              const p = enParts((v) => `${v} total views`, (v) => `${v} verified`, (v) => `${v} on my top post`);
+              return p.length ? `😭 No way, my last 7 days on X hit ${joinEn(p)}.` : '😭 No way, just pulled my 7-day X views breakdown.';
+            })(),
+            zhCta: '如果你也想每周一眼看清总曝光走势和爆款贡献，可以装个蓝V大神试试',
+            enCta: 'Want weekly view trends and top-post breakdowns right on X? Try XGuru',
+          },
+          {
+            id: 'flex',
+            zhLabel: '直接晒数',
+            enLabel: 'Straight flex',
+            zhLine: (() => {
+              const p = zhParts((v) => `总曝光 ${v}`, (v) => `蓝V曝光 ${v}`, (v) => `最高单条 ${v}`, (c) => `共计 ${c} 篇上榜`);
+              return p.length ? `晒一下近 7 天的 X 曝光成绩单，${p.join('，')}。` : '晒一下近 7 天的 X 曝光明细。';
+            })(),
+            enLine: (() => {
+              const p = enParts((v) => `${v} total views`, (v) => `${v} verified`, (v) => `${v} top post`);
+              return p.length ? `Sharing my 7-day X views breakdown. ${cap(joinEn(p))}.` : 'Sharing my 7-day X views breakdown.';
+            })(),
+            zhCta: '想直观对比新帖和老帖 7 天贡献的话，可以装个蓝V大神试试',
+            enCta: 'See what your posts pulled in over 7 days with XGuru',
+          },
+          {
+            id: 'humble',
+            zhLabel: '轻松凡尔赛',
+            enLabel: 'Humblebrag',
+            zhLine: (() => {
+              const p = zhParts((v) => `总曝光不知不觉跑到了 ${v}`, (v) => `蓝V曝光 ${v}`, (v) => `代表作一条就拿了 ${v}`, (c) => `有 ${c} 篇都在持续贡献`);
+              return p.length ? `这周也就是在 X 上照常发发内容，刚复盘近 7 天曝光明细，${p.join('，')}。` : '这周也就是在 X 上照常发发内容，刚复盘近 7 天曝光趋势还挺稳。';
+            })(),
+            enLine: (() => {
+              const p = enParts((v) => `${v} views`, (v) => `${v} verified`, (v) => `${v} on one post`);
+              return p.length ? `Posting as usual this week and somehow reached ${joinEn(p)} in 7d.` : 'Posting as usual this week and my 7-day breakdown looks solid.';
+            })(),
+            zhCta: '想顺手复盘自己每周到底哪类内容最稳，也可以装个蓝V大神试试',
+            enCta: 'Curious how your 7-day reach stacks up per post? Install XGuru',
+          },
+          {
+            id: 'milestone',
+            zhLabel: '阶段打卡',
+            enLabel: 'Milestone',
+            zhLine: (() => {
+              const p = zhParts((v) => `近 7 天总曝光 ${v}`, (v) => `蓝V曝光 ${v}`, (v) => `单条最高 ${v}`, (c) => `累计 ${c} 篇贡献曝光`);
+              return p.length ? `本周 X 内容曝光小复盘，${p.join('，')}，摸清节奏继续发。` : '本周 X 内容曝光小复盘，稳住节奏继续更新。';
+            })(),
+            enLine: (() => {
+              const p = enParts((v) => `${v} views`, (v) => `${v} verified`, (v) => `${v} top post`);
+              return p.length ? `Weekly X check-in. Closed 7 days with ${joinEn(p)}.` : 'Weekly X check-in. Reviewing my 7-day views breakdown.';
+            })(),
+            zhCta: '也在按周复盘 X 曝光结构的朋友，可以装个蓝V大神试试',
+            enCta: 'Doing weekly X content reviews? Get clear view breakdowns with XGuru',
+          },
+          {
+            id: 'omg',
+            zhLabel: '太夸张了',
+            enLabel: 'Unbelievable',
+            zhLine: (() => {
+              const p = zhParts((v) => `总曝光直接干到 ${v}`, (v) => `蓝V曝光 ${v}`, (v) => `榜首一条就贡献了 ${v}`, (c) => `${c} 篇一起发力`);
+              return p.length ? `😱 太夸张了，刚点开近 7 天的 X 曝光明细，${p.join('，')}。` : '😱 太夸张了，刚点开近 7 天的 X 曝光明细有点震撼。';
+            })(),
+            enLine: (() => {
+              const p = enParts((v) => `${v} total views`, (v) => `${v} verified`, (v) => `${v} from one post`);
+              return p.length ? `😱 Wild week on X. Pulled ${joinEn(p)} over the last 7 days.` : '😱 Wild week on X looking at my 7-day breakdown.';
+            })(),
+            zhCta: '如果你想一眼看懂 7 天蓝V曝光曲线和老帖长尾，抓紧装个蓝V大神试试',
+            enCta: 'Track 7-day verified view curves and post gains right on X with XGuru',
+          },
+          {
+            id: 'mindblown',
+            zhLabel: '我惊呆了',
+            enLabel: 'Mind blown',
+            zhLine: (() => {
+              const p = zhParts((v) => `7天总曝光 ${v}`, (v) => `蓝V曝光 ${v}`, (v) => `单条最高竟然贡献了 ${v}`, (c) => `一共统计到 ${c} 篇贡献`);
+              return p.length ? `🤯 我惊呆了，复盘完这 7 天每条内容的贡献分布才发现，${p.join('，')}。` : '🤯 我惊呆了，把近 7 天每条内容的曝光摊开看，规律太清楚了。';
+            })(),
+            enLine: (() => {
+              const p = enParts((v) => `${v} views`, (v) => `${v} verified`, (v) => `${v} top contributor`);
+              return p.length ? `🤯 Mind blown seeing the 7-day breakdown. ${cap(joinEn(p))}.` : '🤯 Mind blown seeing what really drove my 7-day views on X.';
+            })(),
+            zhCta: '想直观看到近 7 天流量构成和最高回报内容的，也可以装个蓝V大神试试',
+            enCta: 'See your 7-day view curve and top contributors directly on X with XGuru',
+          },
+          {
+            id: 'speechless',
+            zhLabel: '绝了体',
+            enLabel: 'No kidding',
+            zhLine: (() => {
+              const p = zhParts((v) => `近 7 天总曝光 ${v}`, (v) => `蓝V曝光 ${v}`, (v) => `单条最高 ${v}`, (c) => `${c} 篇持续贡献`);
+              return p.length ? `😅 绝了，差点没注意到这周 X 的曝光涨得这么集中，${p.join('，')}。` : '😅 绝了，没想到近 7 天的 X 曝光明细这么直观。';
+            })(),
+            enLine: (() => {
+              const p = enParts((v) => `${v} views`, (v) => `${v} verified`, (v) => `${v} top post`);
+              return p.length ? `😅 Did not expect my 7-day X reach to add up like that. ${cap(joinEn(p))}.` : '😅 Did not expect my 7-day X breakdown to jump like this.';
+            })(),
+            zhCta: '如果你也想顺手看看自己这周每条帖子的表现，也可以装个蓝V大神试试',
+            enCta: 'Check which posts carried your last 7 days on X with XGuru',
+          },
+          {
+            id: 'hype',
+            zhLabel: '冲起来',
+            enLabel: "Let's go",
+            zhLine: (() => {
+              const p = zhParts((v) => `总曝光 ${v}`, (v) => `蓝V曝光 ${v}`, (v) => `榜首一条 ${v}`, (c) => `${c} 篇持续冲量`);
+              return p.length ? `🔥 这周手感太顺了，近 7 天 X 曝光直接拉满，${p.join('，')}，继续冲！` : '🔥 这周手感太顺了，近 7 天 X 曝光走势拉满，继续冲！';
+            })(),
+            enLine: (() => {
+              const p = enParts((v) => `${v} views`, (v) => `${v} verified`, (v) => `${v} on top`);
+              return p.length ? `🔥 What a 7-day run on X. Closed out ${joinEn(p)}!` : '🔥 Strong 7-day views run on X. Keeping the streak going!';
+            })(),
+            zhCta: '想每周持续跟踪蓝V曝光和爆款走势的朋友，可以装个蓝V大神试试',
+            enCta: 'Keep tabs on your 7-day verified views and top posts with XGuru',
+          },
+        ];
+
+    return specs.map((sp) => ({
+      id: sp.id,
+      label: L(sp.zhLabel, sp.enLabel),
+      iconPath: `icons/mood-${sp.id}.png`,
+      icon: moodIconUrl(sp.id),
+      text: L(`${sp.zhLine}\n\n${sp.zhCta}\n${url}`, `${sp.enLine}\n\n${sp.enCta}\n${url}`),
+    }));
+  }
+
   /** 填入 X 发帖框的多组分享文案模板：先站在用户视角晒数据，最后顺带推荐安装 */
   function postTemplates(d) {
     const V_ = V();
     const url = storeUrl('x_post');
     const joinEn = (arr) => (arr.length <= 1 ? arr[0] || '' : arr.length === 2 ? `${arr[0]} and ${arr[1]}` : `${arr.slice(0, -1).join(', ')}, and ${arr[arr.length - 1]}`);
     const cap = (s) => (s ? s[0].toUpperCase() + s.slice(1) : s);
+    if (d && d.cardType === 'exposure') return exposureTemplates(d, url, joinEn, cap);
 
     if (d.enrolled) {
       const hasTotal = d.total != null && Number.isFinite(d.total);
@@ -599,32 +1102,28 @@
   }
 
   function posterMetrics(d) {
+    if (d && d.cardType === 'exposure') {
+      const hasChart = !!(d.chart && Array.isArray(d.chart.points) && d.chart.points.length >= 2);
+      const cy = 230;
+      const ch = hasChart ? 690 : 410;
+      const items = Array.isArray(d.items) ? d.items.slice(0, 5) : [];
+      const ty = cy + ch + 30;
+      const rowH = 72;
+      const th = items.length ? 90 + items.length * rowH + 18 : 0;
+      const qy = items.length ? ty + th + 34 : cy + ch + 36;
+      const qs = 140;
+      return { isExposure: true, hasChart, cy, ch, items, ty, rowH, th, qy, qs, width: W, height: qy + qs + 44 };
+    }
     const topPosts = Array.isArray(d.topPosts) ? d.topPosts.slice(0, 3) : (d.top ? [d.top] : []);
     const ty = 950;
     const rowH = 68;
     const th = topPosts.length ? 90 + topPosts.length * rowH + 16 : 0;
     const qy = topPosts.length ? ty + th + 34 : 956;
     const qs = 140;
-    return { topPosts, ty, rowH, th, qy, qs, width: W, height: qy + qs + 44 };
+    return { isExposure: false, topPosts, ty, rowH, th, qy, qs, width: W, height: qy + qs + 44 };
   }
 
-  async function draw(d) {
-    const V_ = V();
-    const { topPosts, ty, rowH, th, qy, qs, width, height: canvasH } = posterMetrics(d);
-    const c = document.createElement('canvas');
-    c.width = width;
-    c.height = canvasH;
-    const g = c.getContext('2d');
-    const [avatar, logo] = await Promise.all([
-      loadBitmap(d.avatar),
-      loadBitmap((() => { try { return chrome.runtime.getURL('icons/icon128.png'); } catch (e) { return null; } })()),
-    ]);
-
-    // 背景：与主面板卡片一致的简约质感浅灰（--soft: #f7f9f9）
-    g.fillStyle = '#f7f9f9';
-    g.fillRect(0, 0, W, canvasH);
-
-    // 顶部：头像、@handle、第二行蓝V大神/XGuru标签
+  function drawHeader(g, d, avatar, logo, V_) {
     const ax = 72, ay = 72, as = 104;
     g.save();
     g.beginPath();
@@ -653,14 +1152,12 @@
     const hasFollowers = d.followers != null || d.verifiedFollowers != null;
     const nameY = hasFollowers ? 114 : 138;
 
-    // 先测算第一行右侧品牌称号标签宽度，避免昵称过长时重叠
     font(g, 23, 700);
     const brand = V_.brandName();
     const bh = 42;
     const iconSize = 26;
     const bw = 9 + iconSize + 7 + g.measureText(brand).width + 16;
 
-    // 第一行：昵称 + 蓝V大神/XGuru 标签（去掉独立蓝V对勾）
     g.textAlign = 'left';
     g.textBaseline = 'alphabetic';
     g.fillStyle = INK;
@@ -685,7 +1182,6 @@
     font(g, 23, 700);
     g.fillText(brand, bx + 9 + iconSize + 7, by + bh / 2 + 1);
 
-    // 第二行：粉丝数据左对齐起始于 x = 204
     if (hasFollowers) {
       let fx = 204;
       const midY = 154;
@@ -723,6 +1219,460 @@
       }
     }
     g.textBaseline = 'alphabetic';
+  }
+
+  function drawStatsStrip(g, cx, cw, px, sy, stats) {
+    g.strokeStyle = LINE;
+    g.lineWidth = 2;
+    g.beginPath();
+    g.moveTo(px, sy - 34);
+    g.lineTo(cx + cw - 56, sy - 34);
+    g.stroke();
+    const colWd = (cw - 112) / 3;
+    stats.forEach(([k, v, col, sub, muted], i) => {
+      const x = px + i * colWd;
+      if (i) {
+        g.strokeStyle = LINE;
+        g.beginPath();
+        g.moveTo(x - 20, sy - 6);
+        g.lineTo(x - 20, sy + 86);
+        g.stroke();
+      }
+      g.fillStyle = MUTE;
+      font(g, 26, 500);
+      g.fillText(fitText(g, k, colWd - 24), x, sy + 10);
+
+      let subW = 0;
+      if (sub) {
+        font(g, 20, 700);
+        subW = g.measureText(sub).width + 18;
+      }
+      const maxColW = colWd - 24;
+      let valSize = 52;
+      let showSub = !!sub;
+      for (const sz of [52, 46, 40, 36, 32]) {
+        font(g, sz, 800);
+        const totalW = g.measureText(v).width + (sub ? 10 + subW : 0);
+        valSize = sz;
+        if (totalW <= maxColW) break;
+      }
+      font(g, valSize, 800);
+      if (sub && g.measureText(v).width + 10 + subW > maxColW) {
+        showSub = false;
+        for (const sz of [52, 46, 40, 36]) {
+          font(g, sz, 800);
+          valSize = sz;
+          if (g.measureText(v).width <= maxColW) break;
+        }
+      }
+      g.fillStyle = col;
+      const vText = fitText(g, v, showSub ? maxColW - subW - 10 : maxColW);
+      g.fillText(vText, x, sy + 72);
+      if (showSub) {
+        const vw = g.measureText(vText).width;
+        const bx = x + vw + 10;
+        const by = sy + 37;
+        const bh = 34;
+        font(g, 20, 700);
+        g.fillStyle = muted ? 'rgba(83,100,113,0.10)' : 'rgba(0,186,124,0.12)';
+        rr(g, bx, by, subW, bh, bh / 2);
+        g.fill();
+        g.fillStyle = muted ? MUTE : '#00a36c';
+        g.textBaseline = 'middle';
+        g.fillText(sub, bx + 9, by + bh / 2 + 1);
+        g.textBaseline = 'alphabetic';
+      }
+    });
+  }
+
+  function drawWaveFrame(g, x, y, w, h, chart, V_) {
+    const ptsRaw = chart.points || [];
+    if (ptsRaw.length < 2) return;
+
+    g.save();
+    g.fillStyle = '#f7f9f9';
+    rr(g, x, y, w, h, 24);
+    g.fill();
+    g.strokeStyle = '#e8eef2';
+    g.lineWidth = 1.5;
+    rr(g, x + 0.75, y + 0.75, w - 1.5, h - 1.5, 23.25);
+    g.stroke();
+    g.restore();
+
+    g.textBaseline = 'middle';
+    g.fillStyle = MUTE;
+    font(g, 22, 700);
+    g.fillText(chart.title || '', x + 26, y + 32);
+    if (chart.cap) {
+      g.textAlign = 'right';
+      font(g, 20, 500);
+      g.fillText(chart.cap, x + w - 26, y + 32);
+      g.textAlign = 'left';
+    }
+    g.textBaseline = 'alphabetic';
+
+    const vals = ptsRaw.map((p) => Number(p.val) || 0);
+    const rawMin = Math.min(...vals);
+    const rawMax = Math.max(...vals, 0);
+    let yMin = 0;
+    let yMax = niceMax(rawMax);
+    if (chart.zoom) {
+      if (rawMax === rawMin) {
+        const span = Math.max(10, Math.round(rawMax * 0.05) || 10);
+        yMin = Math.max(0, rawMin - span);
+        yMax = rawMax + span;
+      } else {
+        const span = rawMax - rawMin;
+        const step = niceMax(span / 4) / 2 || 1;
+        yMin = Math.max(0, Math.floor((rawMin - span * 0.12) / step) * step);
+        yMax = Math.ceil((rawMax + span * 0.12) / step) * step;
+        if (yMax <= yMin) yMax = yMin + step;
+      }
+    }
+    const yMid = Math.round((yMin + yMax) / 2);
+    const ySpan = Math.max(1, yMax - yMin);
+    const peakIdx = rawMax > 0 ? vals.indexOf(rawMax) : -1;
+
+    const plotX = x + 108;
+    const plotR = x + w - 28;
+    const plotW = plotR - plotX;
+    const plotTop = y + 86;
+    const plotBot = y + h - 50;
+    const plotH = plotBot - plotTop;
+
+    // 左侧 3 档刻度 & 水平虚线网格
+    const yTicks = [
+      [plotTop, V_.fmtCount(yMax)],
+      [(plotTop + plotBot) / 2, V_.fmtCount(yMid)],
+      [plotBot, V_.fmtCount(yMin)],
+    ];
+    yTicks.forEach(([tyLine, label]) => {
+      g.save();
+      g.setLineDash([5, 6]);
+      g.strokeStyle = '#dce4e9';
+      g.lineWidth = 1.5;
+      g.beginPath();
+      g.moveTo(plotX, tyLine);
+      g.lineTo(plotR, tyLine);
+      g.stroke();
+      g.restore();
+
+      g.textAlign = 'right';
+      g.textBaseline = 'middle';
+      g.fillStyle = MUTE;
+      font(g, 19, 500);
+      g.fillText(label, plotX - 14, tyLine);
+    });
+    g.textAlign = 'left';
+    g.textBaseline = 'alphabetic';
+
+    const n = vals.length;
+    const padX = n <= 7 ? 20 : 12;
+    const pts = vals.map((v, i) => ({
+      px: plotX + padX + (n > 1 ? (i / (n - 1)) * (plotW - padX * 2) : (plotW - padX * 2) / 2),
+      py: plotBot - ((v - yMin) / ySpan) * plotH,
+    }));
+
+    // 渐变动效填充区域
+    const fill = g.createLinearGradient(0, plotTop, 0, plotBot);
+    fill.addColorStop(0, 'rgba(29, 155, 240, 0.24)');
+    fill.addColorStop(1, 'rgba(29, 155, 240, 0.01)');
+    g.beginPath();
+    g.moveTo(pts[0].px, plotBot);
+    g.lineTo(pts[0].px, pts[0].py);
+    for (let i = 1; i < pts.length; i++) {
+      const p0 = pts[i - 1];
+      const p1 = pts[i];
+      const mx = (p0.px + p1.px) / 2;
+      g.bezierCurveTo(mx, p0.py, mx, p1.py, p1.px, p1.py);
+    }
+    g.lineTo(pts[pts.length - 1].px, plotBot);
+    g.closePath();
+    g.fillStyle = fill;
+    g.fill();
+
+    // 主曲线
+    g.beginPath();
+    g.moveTo(pts[0].px, pts[0].py);
+    for (let i = 1; i < pts.length; i++) {
+      const p0 = pts[i - 1];
+      const p1 = pts[i];
+      const mx = (p0.px + p1.px) / 2;
+      g.bezierCurveTo(mx, p0.py, mx, p1.py, p1.px, p1.py);
+    }
+    g.strokeStyle = BLUE;
+    g.lineWidth = 4.5;
+    g.lineJoin = 'round';
+    g.lineCap = 'round';
+    g.stroke();
+
+    // 节点圆点 + 峰值标注气泡
+    pts.forEach((p, i) => {
+      if (i === peakIdx) {
+        g.save();
+        g.fillStyle = 'rgba(29, 155, 240, 0.20)';
+        g.beginPath();
+        g.arc(p.px, p.py, 12, 0, Math.PI * 2);
+        g.fill();
+        g.fillStyle = BLUE;
+        g.beginPath();
+        g.arc(p.px, p.py, 6, 0, Math.PI * 2);
+        g.fill();
+        g.strokeStyle = '#fff';
+        g.lineWidth = 2.5;
+        g.stroke();
+
+        const peakTxt = V_.fmtCount(rawMax);
+        font(g, 20, 800);
+        const pw = g.measureText(peakTxt).width + 20;
+        const ph = 30;
+        const minCx = plotX + pw / 2;
+        const maxCx = plotR - pw / 2;
+        const pillCx = Math.max(minCx, Math.min(maxCx, p.px));
+        const pillY = Math.max(y + 48, p.py - 12 - ph);
+        g.shadowColor = 'rgba(15, 20, 25, 0.08)';
+        g.shadowBlur = 8;
+        g.shadowOffsetY = 2;
+        g.fillStyle = '#fff';
+        rr(g, pillCx - pw / 2, pillY, pw, ph, 15);
+        g.fill();
+        g.shadowBlur = 0;
+        g.shadowOffsetY = 0;
+        g.fillStyle = BLUE;
+        g.textAlign = 'center';
+        g.textBaseline = 'middle';
+        g.fillText(peakTxt, pillCx, pillY + ph / 2 + 1);
+        g.restore();
+      } else if (n <= 14) {
+        g.save();
+        g.fillStyle = '#fff';
+        g.beginPath();
+        g.arc(p.px, p.py, 4.5, 0, Math.PI * 2);
+        g.fill();
+        g.strokeStyle = BLUE;
+        g.lineWidth = 2.5;
+        g.stroke();
+        g.restore();
+      }
+    });
+
+    // X 轴标签
+    const step = n <= 7 ? 1 : Math.ceil((n - 1) / 5);
+    g.fillStyle = MUTE;
+    font(g, 19, 500);
+    g.textBaseline = 'alphabetic';
+    ptsRaw.forEach((pt, i) => {
+      const show = n <= 7 || i === 0 || i === n - 1 || (i % step === 0 && (n - 1 - i) >= Math.ceil(step * 0.6));
+      if (!show || !pt.label) return;
+      g.textAlign = i === 0 && n > 7 ? 'left' : (i === n - 1 && n > 7 ? 'right' : 'center');
+      g.fillText(pt.label, pts[i].px, y + h - 18);
+    });
+    g.textAlign = 'left';
+  }
+
+  function drawExposureCard(g, d, pm, V_) {
+    const cx = 60, cy = pm.cy, cw = W - 120, ch = pm.ch;
+    shadowCard(g, cx, cy, cw, ch, 44);
+    const px = cx + 56;
+    const rightX = cx + cw - 56;
+
+    // 卡片头部：左标题 + 右时间范围胶囊
+    g.fillStyle = MUTE;
+    font(g, 30, 600);
+    g.fillText(d.heroLabel, px, cy + 80);
+
+    if (d.scopeBadge) {
+      font(g, 22, 700);
+      const badgeW = g.measureText(d.scopeBadge).width + 30;
+      const badgeH = 40;
+      const bx = rightX - badgeW;
+      const by = cy + 49;
+      g.fillStyle = 'rgba(29, 155, 240, 0.11)';
+      rr(g, bx, by, badgeW, badgeH, 20);
+      g.fill();
+      g.fillStyle = BLUE;
+      g.textBaseline = 'middle';
+      g.textAlign = 'center';
+      g.fillText(d.scopeBadge, bx + badgeW / 2, by + badgeH / 2 + 1);
+      g.textAlign = 'left';
+      g.textBaseline = 'alphabetic';
+    }
+
+    // 核心大数字 + 环比胶囊
+    const heroStr = d.heroHasValue ? V_.fmtCount(d.heroValue) : '—';
+    g.fillStyle = INK;
+    font(g, 104, 800);
+    g.fillText(heroStr, px - 4, cy + 194);
+
+    if (d.heroDeltaPct != null && Number.isFinite(d.heroDeltaPct)) {
+      const pct = Math.round(d.heroDeltaPct * 100);
+      const up = pct >= 0;
+      const pctLabel = `${up ? '▲ +' : '▼ '}${pct}%`;
+      const numW = g.measureText(heroStr).width;
+      font(g, 24, 700);
+      const pw = g.measureText(pctLabel).width + 26;
+      const ph = 42;
+      const tx = px + numW + 20;
+      if (tx + pw <= rightX) {
+        const ty = cy + 144;
+        g.fillStyle = up ? 'rgba(0, 186, 124, 0.13)' : 'rgba(224, 36, 94, 0.11)';
+        rr(g, tx, ty, pw, ph, ph / 2);
+        g.fill();
+        g.fillStyle = up ? '#00a36c' : '#d62456';
+        g.textBaseline = 'middle';
+        g.fillText(pctLabel, tx + 13, ty + ph / 2 + 1);
+        g.textBaseline = 'alphabetic';
+      }
+    }
+
+    if (pm.hasChart) {
+      drawWaveFrame(g, px, cy + 226, cw - 112, 262, d.chart, V_);
+    }
+
+    drawStatsStrip(g, cx, cw, px, cy + ch - 130, d.stats);
+
+    // 底部贡献/发布排行卡片（最多 5 条）
+    if (pm.items.length) {
+      const ty = pm.ty;
+      shadowCard(g, cx, ty, cw, pm.th, 36);
+      font(g, 24, 800);
+      const kindSuffix = d.kind === 'post'
+        ? L(' · 短帖', ' · Posts')
+        : d.kind === 'article'
+          ? L(' · 文章', ' · Articles')
+          : d.kind === 'reply'
+            ? L(' · 回复', ' · Replies')
+            : '';
+      const tagBase = d.scope === 'today'
+        ? L(`🔥 今日贡献 Top ${pm.items.length}`, `🔥 Today top ${pm.items.length}`)
+        : d.isDelta
+          ? L(`🔥 近 7 天新增 Top ${pm.items.length}`, `🔥 Top gainers (7d)`)
+          : L(`🔥 近 7 天发布 Top ${pm.items.length}`, `🔥 Top published (7d)`);
+      const tag = tagBase + kindSuffix;
+      const tagW = g.measureText(tag).width + 32;
+      g.fillStyle = 'rgba(245, 179, 1, 0.16)';
+      rr(g, px, ty + 26, tagW, 42, 21);
+      g.fill();
+      g.fillStyle = '#8a5a00';
+      g.textBaseline = 'middle';
+      g.fillText(tag, px + 16, ty + 47);
+
+      const rankCols = ['#f5b301', '#8fa0b2', '#d4824a', '#9aa7b4', '#9aa7b4'];
+      const kindChip = (k) => (
+        k === 'article' ? L('文章', 'Article') : k === 'reply' ? L('回复', 'Reply') : L('短帖', 'Post')
+      );
+      const fallbackTxt = (k) => (
+        k === 'article' ? L('（文章）', '(Article)') : k === 'reply' ? L('（回复）', '(Reply)') : L('（无文字）', '(no text)')
+      );
+
+      pm.items.forEach((item, i) => {
+        const ry = ty + 88 + i * pm.rowH;
+        if (i > 0) {
+          g.strokeStyle = LINE;
+          g.lineWidth = 1.5;
+          g.beginPath();
+          g.moveTo(px, ry);
+          g.lineTo(rightX, ry);
+          g.stroke();
+        }
+        const midY = ry + pm.rowH / 2;
+
+        // 右侧增量/曝光数值
+        const unit = L('曝光', 'views');
+        const valStr = `${item.isDelta ? '+' : ''}${V_.fmtCount(item.value)}`;
+        g.textAlign = 'right';
+        g.textBaseline = 'middle';
+        g.fillStyle = MUTE;
+        font(g, 20, 500);
+        const unitW = g.measureText(unit).width;
+        g.fillText(unit, rightX, midY + 2);
+        g.fillStyle = BLUE;
+        font(g, 30, 800);
+        const numW = g.measureText(valStr).width;
+        g.fillText(valStr, rightX - unitW - 8, midY);
+
+        // 左侧名次圆标
+        const badgeR = 16;
+        const badgeCx = px + badgeR;
+        g.beginPath();
+        g.arc(badgeCx, midY, badgeR, 0, Math.PI * 2);
+        g.fillStyle = rankCols[i] || '#9aa7b4';
+        g.fill();
+        g.fillStyle = '#fff';
+        g.textAlign = 'center';
+        font(g, 19, 800);
+        g.fillText(String(i + 1), badgeCx, midY + 1);
+
+        // 类型标签
+        const chipX = px + badgeR * 2 + 12;
+        const kLabel = kindChip(item.kind);
+        font(g, 18, 700);
+        const kw = g.measureText(kLabel).width + 18;
+        const kh = 28;
+        g.fillStyle = item.kind === 'reply' ? 'rgba(245, 179, 1, 0.16)' : '#eef2f5';
+        rr(g, chipX, midY - kh / 2, kw, kh, 8);
+        g.fill();
+        g.fillStyle = item.kind === 'reply' ? '#9e6b00' : MUTE;
+        g.textAlign = 'center';
+        g.fillText(kLabel, chipX + kw / 2, midY + 1);
+
+        // 帖子摘要
+        const tx = chipX + kw + 12;
+        const maxTitleW = Math.max(120, rightX - numW - unitW - 8 - 22 - tx);
+        const cleanText = String(item.text || '').replace(/\s+/g, ' ').trim() || fallbackTxt(item.kind);
+        g.textAlign = 'left';
+        g.fillStyle = INK;
+        font(g, 26, 600);
+        g.fillText(fitText(g, cleanText, maxTitleW), tx, midY);
+      });
+      g.textBaseline = 'alphabetic';
+      g.textAlign = 'left';
+    }
+  }
+
+  function drawFooter(g, qy, qs) {
+    const qx = W - 72 - qs;
+    const matrix = root.XP.qr.encode(storeUrl('share_card'));
+    shadowCard(g, qx - 12, qy - 12, qs + 24, qs + 24, 20);
+    const n = matrix.length;
+    const cell = qs / n;
+    g.fillStyle = INK;
+    for (let y = 0; y < n; y++) for (let x = 0; x < n; x++) if (matrix[y][x]) g.fillRect(qx + x * cell, qy + y * cell, Math.ceil(cell), Math.ceil(cell));
+    const qrTextX = qx - 12 - 32;
+    g.textAlign = 'right';
+    g.fillStyle = INK;
+    font(g, 34, 800);
+    g.fillText(L('蓝V大神 · X 创作者收益助手', 'XGuru · X creator earnings tracker'), qrTextX, qy + 60);
+    g.fillStyle = MUTE;
+    font(g, 26, 500);
+    g.fillText(L('扫码立即加入', 'Scan to join now'), qrTextX, qy + 106);
+    g.textAlign = 'left';
+  }
+
+  async function draw(d) {
+    const V_ = V();
+    const pm = posterMetrics(d);
+    const { topPosts, ty, rowH, th, qy, qs, width, height: canvasH } = pm;
+    const c = document.createElement('canvas');
+    c.width = width;
+    c.height = canvasH;
+    const g = c.getContext('2d');
+    const [avatar, logo] = await Promise.all([
+      loadBitmap(d.avatar),
+      loadBitmap((() => { try { return chrome.runtime.getURL('icons/icon128.png'); } catch (e) { return null; } })()),
+    ]);
+
+    // 背景：与主面板卡片一致的简约质感浅灰（--soft: #f7f9f9）
+    g.fillStyle = '#f7f9f9';
+    g.fillRect(0, 0, W, canvasH);
+
+    drawHeader(g, d, avatar, logo, V_);
+
+    if (pm.isExposure) {
+      drawExposureCard(g, d, pm, V_);
+      drawFooter(g, qy, qs);
+      return new Promise((res) => c.toBlob((b) => res(b), 'image/png'));
+    }
 
     // 主卡片
     const cx = 60, cy = 230, cw = W - 120, ch = 690;
@@ -773,15 +1723,6 @@
         g.textAlign = 'left';
       });
 
-      // 三项指标
-      const sy = cy + 560;
-      g.strokeStyle = LINE;
-      g.lineWidth = 2;
-      g.beginPath();
-      g.moveTo(px, sy - 34);
-      g.lineTo(cx + cw - 56, sy - 34);
-      g.stroke();
-      const colWd = (cw - 112) / 3;
       const avg = 0.1;
       const ratio = d.share != null ? d.share / avg : null;
       const stats = [
@@ -790,37 +1731,7 @@
         [L('蓝V占比', 'Verified share'), d.share != null ? Math.round(d.share * 100) + '%' : '—', INK,
           ratio != null ? `×${ratio.toFixed(1)}` : '', ratio != null && ratio < 1],
       ];
-      stats.forEach(([k, v, col, sub, muted], i) => {
-        const x = px + i * colWd;
-        if (i) {
-          g.strokeStyle = LINE;
-          g.beginPath();
-          g.moveTo(x - 20, sy - 6);
-          g.lineTo(x - 20, sy + 86);
-          g.stroke();
-        }
-        g.fillStyle = MUTE;
-        font(g, 26, 500);
-        g.fillText(k, x, sy + 10);
-        g.fillStyle = col;
-        font(g, 52, 800);
-        g.fillText(v, x, sy + 72);
-        if (sub) {
-          const vw = g.measureText(v).width;
-          font(g, 22, 700);
-          const tw = g.measureText(sub).width + 20;
-          const bx = x + vw + 12;
-          const by = sy + 36;
-          const bh = 36;
-          g.fillStyle = muted ? 'rgba(83,100,113,0.10)' : 'rgba(0,186,124,0.12)';
-          rr(g, bx, by, tw, bh, bh / 2);
-          g.fill();
-          g.fillStyle = muted ? MUTE : '#00a36c';
-          g.textBaseline = 'middle';
-          g.fillText(sub, bx + 10, by + bh / 2 + 1);
-          g.textBaseline = 'alphabetic';
-        }
-      });
+      drawStatsStrip(g, cx, cw, px, cy + 560, stats);
     } else {
       // 未开通：近 7 天蓝V曝光 + 走势 + 达标进度
       g.fillStyle = MUTE;
@@ -941,23 +1852,7 @@
       g.textAlign = 'left';
     }
 
-    // 底部：二维码回流应用商店
-    const qx = W - 72 - qs;
-    const matrix = root.XP.qr.encode(storeUrl('share_card'));
-    shadowCard(g, qx - 12, qy - 12, qs + 24, qs + 24, 20);
-    const n = matrix.length;
-    const cell = qs / n;
-    g.fillStyle = INK;
-    for (let y = 0; y < n; y++) for (let x = 0; x < n; x++) if (matrix[y][x]) g.fillRect(qx + x * cell, qy + y * cell, Math.ceil(cell), Math.ceil(cell));
-    const qrTextX = qx - 12 - 32;
-    g.textAlign = 'right';
-    g.fillStyle = INK;
-    font(g, 34, 800);
-    g.fillText(L('蓝V大神 · X 创作者收益助手', 'XGuru · X creator earnings tracker'), qrTextX, qy + 60);
-    g.fillStyle = MUTE;
-    font(g, 26, 500);
-    g.fillText(L('扫码立即加入', 'Scan to join now'), qrTextX, qy + 106);
-    g.textAlign = 'left';
+    drawFooter(g, qy, qs);
 
     return new Promise((res) => c.toBlob((b) => res(b), 'image/png'));
   }
@@ -986,7 +1881,7 @@
     let ed = composerEditor();
     if (ed) return ed;
     const btn = document.querySelector(
-      'a[data-testid="SideNav_NewTweet_Button"], a[href="/compose/post"], header a[aria-label="Post" i], header a[aria-label="发帖"]'
+      'a[data-testid="SideNav_NewTweet_Button"], a[href="/compose/post"], nav a[aria-label="Post" i], nav a[aria-label="发帖"], nav button[aria-label="Post" i], nav button[aria-label="发帖"], header a[aria-label="Post" i], header a[aria-label="发帖"]'
     );
     if (!btn) return null;
     btn.click();
@@ -1156,6 +2051,8 @@ button.b.pri.loading { opacity: .88; cursor: progress; }
   let hostEl = null;
   let prevOverflow = null;
   let stopLoadingWaves = null;
+  let activeOnClose = null;
+  let activeOnPosted = null;
 
   function startLoadingWaves(container, dark) {
     if (!container) return () => {};
@@ -1241,6 +2138,9 @@ button.b.pri.loading { opacity: .88; cursor: progress; }
       stopLoadingWaves();
       stopLoadingWaves = null;
     }
+    const onCloseCb = activeOnClose;
+    activeOnClose = null;
+    activeOnPosted = null;
     if (!hostEl) return;
     const img = hostEl.shadowRoot.querySelector('.pv img');
     if (img && img.src.startsWith('blob:')) URL.revokeObjectURL(img.src);
@@ -1252,18 +2152,25 @@ button.b.pri.loading { opacity: .88; cursor: progress; }
       prevOverflow = null;
     }
     window.removeEventListener('keydown', onKey, true);
+    if (typeof onCloseCb === 'function') onCloseCb();
   }
   function onKey(ev) {
     if (ev.key === 'Escape') {
       ev.stopPropagation();
+      if (typeof ev.stopImmediatePropagation === 'function') ev.stopImmediatePropagation();
       close();
     }
   }
 
   async function open(m, opts) {
     close();
-    const d = collect(m);
+    const d = opts && opts.exposure ? collectExposure(m, opts.exposure) : collect(m);
     const pm = posterMetrics(d);
+    activeOnClose = opts && typeof opts.onClose === 'function' ? opts.onClose : null;
+    activeOnPosted = opts && typeof opts.onPosted === 'function' ? opts.onPosted : null;
+    const dialogTitle = d.cardType === 'exposure'
+      ? (d.scope === 'today' ? L('分享今日曝光明细', "Share today's views card") : L('分享近 7 天曝光明细', 'Share 7-day views card'))
+      : L('分享我的数据卡片', 'Share your stats card');
     const lastUsedId = opts && opts.lastTemplateId !== undefined ? opts.lastTemplateId : await loadLastTemplateId();
     const templates = orderTemplates(postTemplates(d), lastUsedId);
     let activeId = templates[0].id;
@@ -1273,8 +2180,8 @@ button.b.pri.loading { opacity: .88; cursor: progress; }
     const sh = hostEl.attachShadow({ mode: 'open' });
     sh.innerHTML = `<style>${CSS}</style>
       <div class="bd${opts && opts.dark ? ' dk' : ''}" data-close="1">
-        <div class="dlg" role="dialog" aria-modal="true" aria-label="${L('分享数据卡片', 'Share your stats card')}">
-          <div class="hd"><span class="tt">${L('分享我的数据卡片', 'Share your stats card')}</span><button class="x" data-close="1" aria-label="${L('关闭', 'Close')}">✕</button></div>
+        <div class="dlg" role="dialog" aria-modal="true" aria-label="${dialogTitle}">
+          <div class="hd"><span class="tt">${dialogTitle}</span><button class="x" data-close="1" aria-label="${L('关闭', 'Close')}">✕</button></div>
           <div class="main">
             <div class="pv" style="--poster-w:${pm.width};--poster-h:${pm.height}">
               <div class="pv-stage">
@@ -1469,8 +2376,12 @@ button.b.pri.loading { opacity: .88; cursor: progress; }
       if (posting) return;
       const a = document.createElement('a');
       const t = new Date();
+      const ymd = `${t.getFullYear()}${String(t.getMonth() + 1).padStart(2, '0')}${String(t.getDate()).padStart(2, '0')}`;
+      const prefix = d.cardType === 'exposure'
+        ? (d.scope === 'today' ? L('蓝V大神-今日曝光', 'XGuru-today-views') : L('蓝V大神-近7天曝光', 'XGuru-7d-views'))
+        : L('蓝V大神', 'XGuru');
       a.href = url;
-      a.download = `${L('蓝V大神', 'XGuru')}-${t.getFullYear()}${String(t.getMonth() + 1).padStart(2, '0')}${String(t.getDate()).padStart(2, '0')}.png`;
+      a.download = `${prefix}-${ymd}.png`;
       document.body.appendChild(a);
       a.click();
       a.remove();
@@ -1493,7 +2404,9 @@ button.b.pri.loading { opacity: .88; cursor: progress; }
       }
       if (!hostEl) return;
       if (r.ok || r.partial) {
+        const onPostedCb = activeOnPosted;
         close();
+        if (typeof onPostedCb === 'function') onPostedCb();
         return;
       }
       if (r.intent) {
@@ -1508,7 +2421,7 @@ button.b.pri.loading { opacity: .88; cursor: progress; }
     });
   }
 
-  const api = { open, postTemplates, orderTemplates, postText, collect, posterMetrics, draw, storeUrl };
+  const api = { open, postTemplates, orderTemplates, postText, collect, collectExposure, posterMetrics, draw, storeUrl };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.XP = Object.assign(root.XP || {}, { share: api });
 })(typeof globalThis !== 'undefined' ? globalThis : this);
