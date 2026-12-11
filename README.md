@@ -9,11 +9,11 @@
 [![Chrome Web Store](https://img.shields.io/badge/Chrome%20Web%20Store-Install-1d9bf0?logo=googlechrome&logoColor=white)](https://chromewebstore.google.com/detail/pbnggceodeakkmobobkkghmcdcjcdolb)
 [![Manifest V3](https://img.shields.io/badge/Manifest-V3-00ba7c)](#隐私与安全边界)
 [![Zero Dependencies](https://img.shields.io/badge/Dependencies-Zero-536471)](#自己动手改一版Fork--开发)
-[![License: MIT](https://img.shields.io/badge/License-MIT-f5b301)](LICENSE)
+[![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-f5b301)](LICENSE)
 
 简体中文 | [English](README.en.md)
 
-[界面实拍](#界面实拍) · [核心能力](#核心能力) · [安装使用](#安装使用) · [自己动手改一版](#自己动手改一版Fork--开发) · [隐私与边界](#隐私与安全边界)
+[界面实拍](#界面实拍) · [核心能力](#核心能力) · [安装使用](#安装使用) · [自己动手改一版](#自己动手改一版Fork--开发) · [隐私与边界](#隐私与安全边界) · [开源协议](#开源协议与品牌说明)
 
 </div>
 
@@ -114,3 +114,9 @@ npm run pack    # 打出可上传或分发的 zip 包到 dist/
 - **最小权限**：仅声明 `storage` 权限，不申请 `tabs`、`cookies` 或 `<all_urls>`。
 - **零外部服务器**：所有统计快照、发放记录与偏好设置只存于你的浏览器本机 `chrome.storage.local`，不上传任何数据，也不内置第三方统计埋点。
 - **非官方工具**：收益预估基于你本人的历史实发记录推算，实际结算以 X 官方为准。
+
+## 开源协议与品牌说明
+
+- **源码协议（GNU AGPLv3）**：本仓库代码基于 [GNU Affero General Public License v3.0](LICENSE)（`AGPL-3.0-only`）开源，欢迎个人免费使用、学习、Fork 和提交 PR。任何修改、分发或在线托管的衍生版本都必须以同一 AGPLv3 协议完整开源，禁止闭源套壳或私有化二次分发。
+- **品牌与商店资产**：`蓝V大神`、`XGuru` 名称、图标资产（`icons/`）以及 Chrome 应用商店官方发布页面与物料归作者本人所有。第三方基于源码构建的分发版不得冒用上述名称、图标或假冒官方商店版本。
+- **商业授权**：如需闭源使用、商业化定制或独立商业授权，请通过 X（[@Mileson07](https://x.com/Mileson07)）联系作者。

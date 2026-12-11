@@ -9,11 +9,11 @@
 [![Chrome Web Store](https://img.shields.io/badge/Chrome%20Web%20Store-Install-1d9bf0?logo=googlechrome&logoColor=white)](https://chromewebstore.google.com/detail/pbnggceodeakkmobobkkghmcdcjcdolb)
 [![Manifest V3](https://img.shields.io/badge/Manifest-V3-00ba7c)](#privacy--boundaries)
 [![Zero Dependencies](https://img.shields.io/badge/Dependencies-Zero-536471)](#fork--customize)
-[![License: MIT](https://img.shields.io/badge/License-MIT-f5b301)](LICENSE)
+[![License: AGPL-3.0](https://img.shields.io/badge/License-AGPL--3.0-f5b301)](LICENSE)
 
 [简体中文](README.md) | English
 
-[Live Previews](#live-previews) · [Features](#features) · [Install](#install) · [Fork & Customize](#fork--customize) · [Privacy & Boundaries](#privacy--boundaries)
+[Live Previews](#live-previews) · [Features](#features) · [Install](#install) · [Fork & Customize](#fork--customize) · [Privacy & Boundaries](#privacy--boundaries) · [License](#license--brand-notice)
 
 </div>
 
@@ -112,3 +112,9 @@ If XGuru helps you track your X creator growth, a **Star ⭐** is always appreci
 - **Least Privilege**: Requests only the `storage` permission; no `tabs`, `cookies`, or `<all_urls>`.
 - **Zero External Servers**: All snapshots, payout records, and settings stay inside your browser's `chrome.storage.local` with zero analytics or telemetry.
 - **Unofficial Tool**: Payout estimates are derived solely from your own historical payout records; actual payouts are determined by X.
+
+## License & Brand Notice
+
+- **Source Code License (GNU AGPLv3)**: The codebase in this repository is licensed under the [GNU Affero General Public License v3.0](LICENSE) (`AGPL-3.0-only`). You are free to use, study, fork, and contribute to it. Any modified, redistributed, or network-hosted derivative work must also remain open-source under AGPLv3; closed-source repackaging or proprietary redistribution is not permitted.
+- **Brand & Store Assets**: The names `XGuru` and `蓝V大神`, the extension icons (`icons/`), and the official Chrome Web Store listing assets remain the property of the author. Third-party builds or listings must use distinct branding and must not impersonate the official release.
+- **Commercial Licensing**: For closed-source or commercial licensing inquiries, contact the author on X ([@Mileson07](https://x.com/Mileson07)).
