@@ -66,6 +66,57 @@
     }
   }
 
+  const PRO_API_ORIGIN = 'https://xguru.org';
+
+  async function callXguruProApi(path, opts) {
+    const o = opts || {};
+    const token = String(o.token || '').trim();
+    if (!token) throw new Error('Missing XGuru Pro token');
+    const url = `${PRO_API_ORIGIN}${path}`;
+    const headers = { authorization: `Bearer ${token}` };
+    if (o.body !== undefined) headers['content-type'] = 'application/json';
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), Number(o.timeoutMs) || 30000);
+    try {
+      const res = await fetch(url, {
+        method: o.method || 'GET',
+        headers,
+        signal: controller.signal,
+        body: o.body !== undefined ? JSON.stringify(o.body) : undefined,
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data.ok === false) {
+        const err = new Error(data.error || `XGuru Pro request failed (${res.status})`);
+        err.status = res.status;
+        err.code = data.error || null;
+        throw err;
+      }
+      return data;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async function fetchPublicPacksPreview(opts) {
+    const o = opts || {};
+    const url = `${PRO_API_ORIGIN}/api/packs/preview`;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), Number(o.timeoutMs) || 15000);
+    try {
+      const res = await fetch(url, { method: 'GET', signal: controller.signal });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || data.ok === false) {
+        const err = new Error(data.error || `Official packs preview failed (${res.status})`);
+        err.status = res.status;
+        err.code = data.error || null;
+        throw err;
+      }
+      return data;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   if (typeof chrome !== 'undefined' && chrome.action && chrome.action.onClicked) {
     chrome.action.onClicked.addListener((tab) => {
       handleActionClick(tab, chrome.tabs);
@@ -74,15 +125,59 @@
 
   if (typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.onMessage) {
     chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
-      if (!msg || msg.type !== 'xguru:byok-generate') return false;
-      callOpenAiCompat(msg.payload)
-        .then((text) => sendResponse({ ok: true, text }))
-        .catch((err) => sendResponse({ ok: false, error: (err && err.message) || 'API 调用失败' }));
-      return true;
+      if (!msg || !msg.type) return false;
+      if (msg.type === 'xguru:byok-generate') {
+        callOpenAiCompat(msg.payload)
+          .then((text) => sendResponse({ ok: true, text }))
+          .catch((err) => sendResponse({ ok: false, error: (err && err.message) || 'API 调用失败' }));
+        return true;
+      }
+      if (msg.type === 'xguru:pro-status') {
+        callXguruProApi('/api/pro/status', { token: msg.token })
+          .then((data) => sendResponse({ ok: true, data }))
+          .catch((err) => sendResponse({ ok: false, status: err.status || 0, error: (err && err.message) || 'Pro status check failed' }));
+        return true;
+      }
+      if (msg.type === 'xguru:pro-sync-push') {
+        callXguruProApi('/api/pro/sync', { method: 'PUT', token: msg.token, body: msg.payload })
+          .then((data) => sendResponse({ ok: true, data }))
+          .catch((err) => sendResponse({ ok: false, status: err.status || 0, error: (err && err.message) || 'Pro cloud backup failed' }));
+        return true;
+      }
+      if (msg.type === 'xguru:pro-sync-pull') {
+        callXguruProApi('/api/pro/sync', { method: 'GET', token: msg.token })
+          .then((data) => sendResponse({ ok: true, data }))
+          .catch((err) => sendResponse({ ok: false, status: err.status || 0, error: (err && err.message) || 'Pro cloud restore failed' }));
+        return true;
+      }
+      if (msg.type === 'xguru:pro-generate') {
+        callXguruProApi('/api/pro/ai/draft', {
+          method: 'POST',
+          token: msg.token,
+          timeoutMs: 45000,
+          body: { prompt: msg.payload && msg.payload.prompt },
+        })
+          .then((data) => sendResponse({ ok: true, text: data.text, dailyQuota: data.dailyQuota }))
+          .catch((err) => sendResponse({ ok: false, status: err.status || 0, error: (err && err.message) || 'Pro AI draft failed' }));
+        return true;
+      }
+      if (msg.type === 'xguru:pro-packs-list') {
+        callXguruProApi('/api/pro/packs', { method: 'GET', token: msg.token })
+          .then((data) => sendResponse({ ok: true, data }))
+          .catch((err) => sendResponse({ ok: false, status: err.status || 0, error: (err && err.message) || 'Pro official packs failed' }));
+        return true;
+      }
+      if (msg.type === 'xguru:packs-preview') {
+        fetchPublicPacksPreview()
+          .then((data) => sendResponse({ ok: true, data }))
+          .catch((err) => sendResponse({ ok: false, status: err.status || 0, error: (err && err.message) || 'Official packs preview failed' }));
+        return true;
+      }
+      return false;
     });
   }
 
-  const api = { X_HOME_URL, isXDomainUrl, handleActionClick, callOpenAiCompat };
+  const api = { X_HOME_URL, isXDomainUrl, handleActionClick, callOpenAiCompat, callXguruProApi, fetchPublicPacksPreview };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.XP = Object.assign(root.XP || {}, { background: api });
 })(typeof globalThis !== 'undefined' ? globalThis : this);

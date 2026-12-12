@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "name": "__MSG_extName__",
   "short_name": "__MSG_extShortName__",
-  "version": "0.1.11",
+  "version": "0.1.12",
   "description": "__MSG_extDescription__",
   "icons": {
     "16": "icons/icon16.png",
@@ -25,7 +25,8 @@
   ],
   "host_permissions": [
     "https://x.com/*",
-    "https://twitter.com/*"
+    "https://twitter.com/*",
+    "https://xguru.org/*"
   ],
   "optional_host_permissions": [
     "https://api.openai.com/*",
@@ -83,11 +84,14 @@
         "https://twitter.com/*"
       ],
       "js": [
+        "src/core/tz.js",
         "src/core/parse.js",
         "src/core/estimate.js",
         "src/core/radar.js",
         "src/core/benchmarks.js",
         "src/core/copilot.js",
+        "src/core/ai-brain.js",
+        "src/core/reply-guard.js",
         "src/core/store.js",
         "src/core/log.js",
         "src/content/styles.js",

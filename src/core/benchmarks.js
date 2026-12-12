@@ -12,6 +12,14 @@
   const KEEP_BENCH_DAYS = 30;
   const MAX_POSTS_PER_BM = 60;
   const CACHE_TTL_MS = 6 * HOUR_MS;
+  const VOICE_SAMPLE_MAX_COUNT = 10;
+  const VOICE_SAMPLE_RECENT_DAYS = 7;
+  const VOICE_SAMPLE_RECENT_RATIO = 0.6;
+  const VOICE_SAMPLE_MAX_CHARS = 2800;
+  const VOICE_SAMPLE_MAX_POST_CHARS = 450;
+  const VOICE_SAMPLE_MIN_CLEAN_CHARS = 25;
+  const MAX_STYLE_CARD_LEN = 800;
+  const PACK_PREFIX = 'XGURU-PACK:v1:';
 
   const PRESET_TRACKS = [
     { id: 'ai_tools', zh: 'AI 工具', en: 'AI Tools' },
@@ -101,6 +109,8 @@
       followers: Number(item && item.followers) || 0,
       addedAt: ts,
       updatedAt: 0,
+      lastUsedAsVoiceAt: 0,
+      styleCard: null,
       posts: [],
       maxViews7d: 0,
       lastError: null,
@@ -293,7 +303,204 @@
     };
   }
 
-  /** 选择最久未更新的 1–2 个对标账号，供后台低频轮转同步 */
+  /** 清洗推文文本以提取风格样本：移除 t.co 链接与多余空行，严格保留原始单/双换行节奏 */
+  function cleanVoiceTweetText(raw) {
+    const lines = String(raw || '')
+      .replace(/\r\n?/g, '\n')
+      .split('\n')
+      .map((line) => line.replace(/https?:\/\/t\.co\/\S+/gi, '').replace(/[ \t]+$/g, ''));
+    return lines
+      .join('\n')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim();
+  }
+
+  function effectiveVoiceCharLen(cleaned) {
+    const stripped = String(cleaned || '')
+      .replace(/https?:\/\/\S+/gi, '')
+      .replace(/@[A-Za-z0-9_]+/g, '')
+      .replace(/\s+/g, '');
+    return [...stripped].length;
+  }
+
+  function clampPostChars(text, maxChars) {
+    const chars = [...String(text || '')];
+    if (chars.length <= maxChars) return String(text || '');
+    return chars.slice(0, Math.max(1, maxChars - 1)).join('').trimEnd() + '…';
+  }
+
+  function detectSampleLang(samples) {
+    let cjk = 0;
+    let ascii = 0;
+    for (const s of samples || []) {
+      const txt = String((s && s.text) || '');
+      const cjkMatches = txt.match(/[\u4e00-\u9fff]/g);
+      const asciiMatches = txt.match(/[A-Za-z]/g);
+      if (cjkMatches) cjk += cjkMatches.length;
+      if (asciiMatches) ascii += asciiMatches.length;
+    }
+    const total = cjk + ascii;
+    if (!total) return 'zh';
+    return (cjk / total) >= 0.25 ? 'zh' : 'en';
+  }
+
+  /**
+   * 混合抽取对标账号写作样本（目标 8-10 条，总字符预算 <= 2800，单条 <= 450）：
+   * - 60% 近 7 天最新原创帖（抓当前口癖与关注切面）；
+   * - 40% 近 30 天高互动/高曝光代表作（去重补齐，防近期水帖带偏）；
+   * - 保留换行节奏，自动剔除当前正在改写的原帖与短链接水帖。
+   */
+  function extractBenchmarkVoiceSamples(bm, opts) {
+    if (!bm || !bm.handle) return null;
+    const o = opts || {};
+    const ts = Number.isFinite(o.now) ? o.now : Date.now();
+    const excludeId = o.excludeTweetId != null ? String(o.excludeTweetId) : '';
+    const maxCount = Math.max(1, Number(o.maxCount) || VOICE_SAMPLE_MAX_COUNT);
+    const maxTotalChars = Math.max(100, Number(o.maxTotalChars) || VOICE_SAMPLE_MAX_CHARS);
+    const maxPostChars = Math.max(40, Math.min(maxTotalChars, Number(o.maxPostChars) || VOICE_SAMPLE_MAX_POST_CHARS));
+    const minCleanChars = Number.isFinite(o.minCleanChars) ? Math.max(0, o.minCleanChars) : VOICE_SAMPLE_MIN_CLEAN_CHARS;
+
+    const rawPosts = Array.isArray(bm.posts) ? bm.posts : [];
+    const recentCutoff = ts - VOICE_SAMPLE_RECENT_DAYS * DAY_MS;
+
+    const candidates = [];
+    for (const p of rawPosts) {
+      if (!p || !p.id || p.isRetweet || p.isReply) continue;
+      if (excludeId && String(p.id) === excludeId) continue;
+      const baseText = String(p.text || p.translatedText || '');
+      const cleaned = cleanVoiceTweetText(baseText);
+      if (!cleaned || effectiveVoiceCharLen(cleaned) < minCleanChars) continue;
+      const text = clampPostChars(cleaned, maxPostChars);
+      const len = [...text].length;
+      const views = Math.max(0, Number(p.views) || 0);
+      const likes = Math.max(0, Number(p.likes) || 0);
+      const retweets = Math.max(0, Number(p.retweets) || 0);
+      const replies = Math.max(0, Number(p.replies) || 0);
+      const engRate = views > 0 ? (likes + retweets + replies) / views : 0;
+      const hitScore = views * (1 + Math.min(0.25, engRate) * 8) + likes * 15;
+      candidates.push({
+        id: String(p.id),
+        text,
+        len,
+        views,
+        likes,
+        createdAt: Number(p.createdAt) || 0,
+        isRecent: Number(p.createdAt) >= recentCutoff,
+        hitScore,
+      });
+    }
+
+    const poolRecent = candidates
+      .filter((c) => c.isRecent)
+      .slice()
+      .sort((a, b) => b.createdAt - a.createdAt || b.hitScore - a.hitScore);
+    const poolHits = candidates
+      .slice()
+      .sort((a, b) => b.hitScore - a.hitScore || b.createdAt - a.createdAt);
+
+    const recentCap = Math.max(1, Math.round(maxCount * VOICE_SAMPLE_RECENT_RATIO));
+    const picked = [];
+    const pickedIds = new Set();
+    let usedChars = 0;
+
+    const tryPick = (c) => {
+      if (!c || pickedIds.has(c.id) || picked.length >= maxCount) return false;
+      if (usedChars + c.len > maxTotalChars) return false;
+      pickedIds.add(c.id);
+      picked.push(c);
+      usedChars += c.len;
+      return true;
+    };
+
+    for (const c of poolRecent) {
+      if (picked.length >= recentCap) break;
+      tryPick(c);
+    }
+    for (const c of poolHits) {
+      if (picked.length >= maxCount) break;
+      tryPick(c);
+    }
+    if (picked.length < maxCount) {
+      for (const c of poolRecent) {
+        if (picked.length >= maxCount) break;
+        tryPick(c);
+      }
+    }
+
+    const n = picked.length;
+    const avgLen = n ? Math.round(usedChars / n) : 0;
+    const listCnt = picked.filter((s) => /\n\s*(?:\d+[.)、]|[-*•])/.test(s.text)).length;
+    const newlineCnt = picked.reduce((sum, s) => sum + ((s.text.match(/\n/g) || []).length), 0);
+    const recent7dCount = picked.filter((s) => s.isRecent).length;
+    const styleCard = bm.styleCard && typeof bm.styleCard === 'object' && String(bm.styleCard.text || '').trim()
+      ? bm.styleCard
+      : null;
+
+    return {
+      handle: bm.handle,
+      name: bm.name || bm.handle,
+      samples: picked.map((s) => ({
+        id: s.id,
+        text: s.text,
+        views: s.views,
+        createdAt: s.createdAt,
+        isRecent: s.isRecent,
+      })),
+      totalChars: usedChars,
+      recent7dCount,
+      totalArchived: rawPosts.length,
+      avgLen,
+      listRate: n ? listCnt / n : 0,
+      newlineDensity: n ? newlineCnt / n : 0,
+      detectedLang: detectSampleLang(picked),
+      updatedAt: bm.updatedAt || 0,
+      styleCard,
+    };
+  }
+
+  function markBenchmarkVoiceUsed(acct, handle, now) {
+    const bm = findBenchmark(acct, handle);
+    if (!bm) return null;
+    bm.lastUsedAsVoiceAt = Number.isFinite(now) ? now : Date.now();
+    return bm;
+  }
+
+  function saveBenchmarkStyleCard(acct, handle, text, opts) {
+    const bm = findBenchmark(acct, handle);
+    if (!bm) return null;
+    const o = opts || {};
+    const ts = Number.isFinite(o.now) ? o.now : Date.now();
+    const clean = String(text || '').replace(/\r\n?/g, '\n').trim().slice(0, MAX_STYLE_CARD_LEN);
+    bm.styleCard = clean
+      ? {
+          text: clean,
+          updatedAt: ts,
+          sampleCount: Number(o.sampleCount) || 0,
+          isEdited: !!o.isEdited,
+        }
+      : null;
+    return bm;
+  }
+
+  function sortBenchmarksForVoice(list) {
+    return (Array.isArray(list) ? list : [])
+      .filter((b) => b && b.handle)
+      .slice()
+      .sort((a, b) => {
+        const ua = Number(a.lastUsedAsVoiceAt) || 0;
+        const ub = Number(b.lastUsedAsVoiceAt) || 0;
+        if (ua !== ub) return ub - ua;
+        const ha = Array.isArray(a.posts) && a.posts.length > 0 ? 1 : 0;
+        const hb = Array.isArray(b.posts) && b.posts.length > 0 ? 1 : 0;
+        if (ha !== hb) return hb - ha;
+        const va = Number(a.maxViews7d) || 0;
+        const vb = Number(b.maxViews7d) || 0;
+        if (va !== vb) return vb - va;
+        return (Number(b.addedAt) || 0) - (Number(a.addedAt) || 0);
+      });
+  }
+
+  /** 选择最久未更新的 1–2 个对标账号，供后台低频轮转同步（优先保鲜常用写作分身） */
   function pickNextStaleBenchmarks(acct, now, opts) {
     const ts = Number.isFinite(now) ? now : Date.now();
     const b = ensureBenchmarksState(acct);
@@ -302,7 +509,13 @@
     return b.list
       .filter((item) => item && item.handle && (!item.updatedAt || ts - item.updatedAt >= staleMs))
       .slice()
-      .sort((a, bItem) => (a.updatedAt || 0) - (bItem.updatedAt || 0))
+      .sort((a, bItem) => {
+        const ua = Number(a.lastUsedAsVoiceAt) || 0;
+        const ub = Number(bItem.lastUsedAsVoiceAt) || 0;
+        if ((ua > 0) !== (ub > 0)) return ub > 0 ? 1 : -1;
+        if (ua > 0 && ub > 0 && ua !== ub) return ub - ua;
+        return (a.updatedAt || 0) - (bItem.updatedAt || 0);
+      })
       .slice(0, maxCount);
   }
 
@@ -311,8 +524,187 @@
     return (Number.isFinite(now) ? now : Date.now()) - bm.updatedAt < CACHE_TTL_MS;
   }
 
+  function encodeBase64UrlUtf8(str) {
+    if (typeof Buffer !== 'undefined') {
+      return Buffer.from(str, 'utf8').toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    }
+    const bytes = new TextEncoder().encode(str);
+    let bin = '';
+    for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+    return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  }
+
+  function decodeBase64UrlUtf8(code) {
+    const b64 = String(code || '').replace(/-/g, '+').replace(/_/g, '/');
+    const pad = b64 + '='.repeat((4 - (b64.length % 4)) % 4);
+    if (typeof Buffer !== 'undefined') {
+      return Buffer.from(pad, 'base64').toString('utf8');
+    }
+    const bin = atob(pad);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return new TextDecoder().decode(bytes);
+  }
+
+  const VALID_TRACK_SET = new Set(PRESET_TRACKS.map((t) => t.id));
+
+  /** 导出分身分享包（仅含轻配置 handle/name/track/可选 styleCard，不含任何推文、隐私或个人数据） */
+  function exportBenchmarkPack(list, opts) {
+    const o = opts || {};
+    const includeStyleCards = o.includeStyleCards !== false;
+    const lang = o.lang === 'en' ? 'en' : 'zh';
+    const seen = new Set();
+    const creators = [];
+    for (const bm of Array.isArray(list) ? list : []) {
+      const h = normalizeHandle(bm && bm.handle);
+      if (!h) continue;
+      const low = h.toLowerCase();
+      if (seen.has(low)) continue;
+      seen.add(low);
+      const track = VALID_TRACK_SET.has(bm && bm.track) ? bm.track : 'custom';
+      const item = {
+        handle: h,
+        name: String((bm && bm.name) || h).trim().slice(0, 60) || h,
+        track,
+      };
+      const cardText = includeStyleCards && bm && bm.styleCard && String(bm.styleCard.text || '').trim();
+      if (cardText) {
+        item.styleCard = cardText.slice(0, MAX_STYLE_CARD_LEN);
+      }
+      creators.push(item);
+    }
+    const title = String(o.title || (lang === 'en' ? 'XGuru Persona Pack' : '蓝V大神 · 写作分身包')).trim().slice(0, 60);
+    const payload = { v: 1, title, creators };
+    const json = JSON.stringify(payload);
+    const code = PACK_PREFIX + encodeBase64UrlUtf8(json);
+    const namesPreview = creators.slice(0, 8).map((c) => `${c.name}(@${c.handle})`).join(lang === 'en' ? ', ' : '、')
+      + (creators.length > 8 ? (lang === 'en' ? `, +${creators.length - 8} more` : ` 等 ${creators.length} 位`) : '');
+    const shareText = lang === 'en'
+      ? `[${title} (${creators.length})]\nIncludes: ${namesPreview}\nCopy this message and open XGuru Watch -> Import:\n${code}`
+      : `【${title}（${creators.length}位）】\n含：${namesPreview}\n复制整段消息，打开蓝V大神「对标 → 导入」即可一键加入：\n${code}`;
+    return { code, shareText, count: creators.length, json };
+  }
+
+  /** 解析粘贴的分身分享包（支持从微信群/X 长文中自动提取 XGURU-PACK:v1:... 或裸 JSON） */
+  function parseBenchmarkPack(rawInput) {
+    const raw = String(rawInput || '').trim();
+    if (!raw) return { ok: false, error: 'empty' };
+    let obj = null;
+    const match = raw.match(/XGURU-PACK:v1:([A-Za-z0-9_-]+)/);
+    if (match) {
+      try {
+        obj = JSON.parse(decodeBase64UrlUtf8(match[1]));
+      } catch (e) {
+        return { ok: false, error: 'invalid_code' };
+      }
+    } else if (raw.startsWith('{')) {
+      try {
+        obj = JSON.parse(raw);
+      } catch (e) {
+        return { ok: false, error: 'invalid_json' };
+      }
+    } else {
+      return { ok: false, error: 'not_found' };
+    }
+
+    if (!obj || typeof obj !== 'object' || !Array.isArray(obj.creators)) {
+      return { ok: false, error: 'invalid_schema' };
+    }
+    const seen = new Set();
+    const creators = [];
+    for (const c of obj.creators) {
+      const h = normalizeHandle(c && c.handle);
+      if (!h) continue;
+      const low = h.toLowerCase();
+      if (seen.has(low)) continue;
+      seen.add(low);
+      const track = VALID_TRACK_SET.has(c && c.track) ? c.track : 'custom';
+      const cardText = c && typeof c.styleCard === 'string'
+        ? c.styleCard.replace(/\r\n?/g, '\n').trim().slice(0, MAX_STYLE_CARD_LEN)
+        : '';
+      creators.push({
+        handle: h,
+        name: String((c && c.name) || h).trim().slice(0, 60) || h,
+        track,
+        styleCard: cardText || '',
+      });
+    }
+    if (!creators.length) return { ok: false, error: 'no_valid_creators' };
+    const title = typeof obj.title === 'string' ? obj.title.trim().slice(0, 60) : '';
+    return { ok: true, title, creators };
+  }
+
+  /** 将解析后的分身包去重合并入本地对标库 */
+  function importBenchmarkPack(acct, pack, opts) {
+    const o = opts || {};
+    const ts = Number.isFinite(o.now) ? o.now : Date.now();
+    const updateExistingStyleCard = !!o.updateExistingStyleCard;
+    const list = pack && Array.isArray(pack.creators) ? pack.creators : [];
+    const addedHandles = [];
+    const updatedHandles = [];
+    const skippedHandles = [];
+    for (const c of list) {
+      const h = normalizeHandle(c && c.handle);
+      if (!h) continue;
+      const existing = findBenchmark(acct, h);
+      const avatar = typeof c.avatar === 'string' ? c.avatar.trim() : '';
+      if (!existing) {
+        const entry = addBenchmark(acct, { handle: h, name: c.name || h, avatar, track: c.track || 'custom' }, ts);
+        if (entry) {
+          if (c.styleCard) {
+            saveBenchmarkStyleCard(acct, entry.handle, c.styleCard, { now: ts, isEdited: false });
+          }
+          addedHandles.push(entry.handle);
+        }
+      } else {
+        if (!existing.avatar && avatar) existing.avatar = avatar;
+        if (updateExistingStyleCard && c.styleCard) {
+          saveBenchmarkStyleCard(acct, existing.handle, c.styleCard, { now: ts, isEdited: false });
+          updatedHandles.push(existing.handle);
+        } else {
+          skippedHandles.push(existing.handle);
+        }
+      }
+    }
+    return { addedHandles, updatedHandles, skippedHandles };
+  }
+
+  /** 计算官方精选包相对当前本地对标库的安装与风格卡覆盖状态 */
+  function computeOfficialPackInstallState(acct, pack) {
+    const items = Array.isArray(pack && pack.creators)
+      ? pack.creators
+      : (Array.isArray(pack && pack.creatorPreviews) ? pack.creatorPreviews : []);
+    let installedCount = 0;
+    let withCardCount = 0;
+    let packWithCardCount = 0;
+    for (const c of items) {
+      const h = normalizeHandle(c && c.handle);
+      if (!h) continue;
+      if (c && typeof c.styleCard === 'string' && c.styleCard.trim()) {
+        packWithCardCount++;
+      }
+      const existing = acct ? findBenchmark(acct, h) : null;
+      if (existing) {
+        installedCount++;
+        if (existing.styleCard && String(existing.styleCard.text || '').trim()) {
+          withCardCount++;
+        }
+      }
+    }
+    const total = items.length;
+    const missingCount = Math.max(0, total - installedCount);
+    const allInstalled = total > 0 && missingCount === 0;
+    const needsCardUpdate = allInstalled && packWithCardCount > withCardCount;
+    return { total, installedCount, missingCount, withCardCount, allInstalled, needsCardUpdate };
+  }
+
   const api = {
     CACHE_TTL_MS,
+    VOICE_SAMPLE_MAX_COUNT,
+    VOICE_SAMPLE_MAX_CHARS,
+    VOICE_SAMPLE_MAX_POST_CHARS,
+    MAX_STYLE_CARD_LEN,
+    PACK_PREFIX,
     PRESET_TRACKS,
     PRESET_CREATORS,
     normalizeHandle,
@@ -327,8 +719,17 @@
     mergeBenchmarkTweets,
     ingestPassiveTweets,
     getBenchmarkTopPosts,
+    cleanVoiceTweetText,
+    extractBenchmarkVoiceSamples,
+    markBenchmarkVoiceUsed,
+    saveBenchmarkStyleCard,
+    sortBenchmarksForVoice,
     pickNextStaleBenchmarks,
     isCacheFresh,
+    exportBenchmarkPack,
+    parseBenchmarkPack,
+    importBenchmarkPack,
+    computeOfficialPackInstallState,
   };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.XP = Object.assign(root.XP || {}, { benchmarks: api });

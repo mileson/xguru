@@ -9,13 +9,22 @@
   if (window.__xguruMain) return;
   window.__xguruMain = true;
 
-  const { parse: P, store: S, view: V, log: Log, radar: R, benchmarks: B, copilot: C } = window.XP;
+  const { parse: P, store: S, view: V, log: Log, radar: R, benchmarks: B, copilot: C, aiBrain: AB, replyGuard: RG, tz: TZ } = window.XP;
+
+  function currentTz() {
+    const lang = V && typeof V.resolveLang === 'function' ? V.resolveLang(settings && settings.lang) : 'zh';
+    if (TZ && typeof TZ.resolveTimezone === 'function') {
+      return TZ.resolveTimezone(settings && settings.timezone, { lang });
+    }
+    return lang === 'en' ? 'America/New_York' : 'Asia/Shanghai';
+  }
   const OCR_PATH = /^\/i\/jf\/creators\/original_content_rewards/;
   const PAYWALL_PATH = /^\/i\/jf\/creators\/analytics_paywall/;
   const CREATOR_PATH = /^\/i\/jf\/creators\//;
   const ANALYTICS_PATH = /^\/i\/account_analytics/;
   const CONTENT_PATH = /^\/i\/account_analytics\/content/;
   const HOME_PATH = /^\/home\/?$/;
+  const NOTIFICATIONS_PATH = /^\/notifications/;
   const DEFAULT_OCR_URL = 'https://x.com/i/jfapi/creators/original_content_rewards';
 
   let handle = null;
@@ -24,6 +33,8 @@
   const ui = {
     collapsed: false,
     showSettings: false,
+    showPro: false,
+    settingsTab: 'general',
     syncing: false,
     syncNote: '',
     exportNote: '',
@@ -43,15 +54,45 @@
     bmAddOpen: null,
     bmAddError: '',
     bmCandOpen: false,
+    bmStyleEditing: false,
+    bmStyleDraft: '',
+    bmStyleBusyHandle: null,
+    bmStyleError: '',
+    bmPackMode: null,
+    bmPackIncludeCards: true,
+    bmPackSelected: null,
+    bmPackInput: '',
+    bmPackUpdateCards: false,
+    bmPackNotice: '',
     aiKeyMasked: '',
+    proBusy: false,
+    proNote: '',
+    proErr: false,
+    grokQuotaBusy: false,
+    formulaBusyKey: '',
+    formulaError: '',
+    formulaErrorKey: '',
     copilot: {
       open: false,
       reqId: 0,
       source: null,
       templateId: 'contrarian',
       generatedTemplateId: '',
+      voiceHandle: '',
+      generatedVoiceHandle: '',
+      draftCache: {},
+      voiceSyncing: false,
+      quickVoiceOpen: false,
+      quickVoiceDraft: '',
+      quickVoiceError: '',
+      contextLoading: false,
+      contextPromise: null,
+      contextAttempted: false,
+      freeWrite: false,
       idea: '',
       generatedIdea: '',
+      topic: '',
+      generatedTopic: '',
       loading: false,
       text: '',
       drafts: [],
@@ -61,9 +102,36 @@
       error: '',
       needWarmup: false,
       fillNote: '',
+      fillNoteKind: '',
+      publishing: false,
       userEdited: false,
       personaOpen: false,
       personaDraft: null,
+      muteMenuOpen: false,
+    },
+    replyGuard: {
+      peekOpen: false,
+      modalOpen: false,
+      settingsModalOpen: false,
+      hasScanned: false,
+      loading: false,
+      phase: '',
+      sending: false,
+      stopRequested: false,
+      finished: false,
+      muteMenuOpen: false,
+      quickVoiceOpen: false,
+      quickVoiceDraft: '',
+      quickVoiceError: '',
+      voiceSyncing: false,
+      items: [],
+      filteredBlacklistCount: 0,
+      totalUnreplied: 0,
+      windowHours: 24,
+      pendingCount: 0,
+      error: '',
+      notice: '',
+      noticeKind: '',
     },
   };
   let host = null;
@@ -256,6 +324,8 @@
     maybeFetchArticleTitles();
     render();
     setTimeout(checkAutoSync, 3000);
+    scheduleTopFormulaCheck(800);
+    maybeBootCloudSync();
   }
 
   function logArticleSkip(reason, extra) {
@@ -456,12 +526,25 @@
         return; // 不是当前登录账号的数据
       }
       acct = await S.update(handle, (a) => {
-        S.mergeContent(a, c, now);
+        S.mergeContent(a, c, now, currentTz());
         if (C) C.reconcileAdopted(a);
         if (msg.tpl && (!msg.fromReplay || !a.syncTemplates || !a.syncTemplates[msg.op])) {
           a.syncTemplates = Object.assign({}, a.syncTemplates, { [msg.op]: msg.tpl });
         }
       });
+      if (Array.isArray(c.posts) && c.posts.length) {
+        recordFeedMetrics(c.posts.map((p) => ({
+          id: p.id,
+          authorHandle: h,
+          text: p.text || '',
+          views: p.impressions || 0,
+          likes: p.likes || 0,
+          retweets: p.retweets || p.reposts || 0,
+          replies: p.replies || 0,
+          bookmarks: p.bookmarks || 0,
+          createdAt: p.createdAt || 0,
+        })));
+      }
       const allPosts = acct.posts || [];
       const articlePosts = allPosts.filter((p) => p && p.kind === 'article');
       logEvent('info', 'ingest.content_ok', {
@@ -501,6 +584,9 @@
     }
     await syncOnboardingState();
     renderSoon();
+    if (msg.op === 'contentPageQuery' || msg.op === 'UserArticlesTweets' || msg.op === 'ArticleEntitiesSlice') {
+      scheduleTopFormulaCheck(600);
+    }
   }
 
   function showSyncNote(text) {
@@ -610,21 +696,62 @@
   const pendingBmFetches = new Map();
   let grokSeq = 0;
   const pendingGrokReqs = new Map();
+  let grokQuotaSeq = 0;
+  const pendingGrokQuotaReqs = new Map();
+  let lastGrokQuotaFetchAt = 0;
+
+  function patchGrokQuotaBoxInDom() {
+    if (!shadow || !acct || !settings || !V || typeof V.renderGrokQuotaBoxInner !== 'function') return;
+    const box = shadow.querySelector('[data-grok-quota-box]');
+    if (!box) return;
+    box.innerHTML = V.renderGrokQuotaBoxInner(V.buildModel(acct, settings, Date.now()), ui);
+  }
+
+  function refreshGrokQuota(force) {
+    if (!handle || !acct || ui.grokQuotaBusy) return Promise.resolve(null);
+    const now = Date.now();
+    const cur = acct.grokQuota && typeof acct.grokQuota === 'object' ? acct.grokQuota : null;
+    const resetValid = !cur || !cur.resetAtMs || cur.resetAtMs > now;
+    if (!force && cur && cur.updatedAt && (now - cur.updatedAt) < 5 * 60000 && resetValid) {
+      return Promise.resolve(cur);
+    }
+    if (force && (now - lastGrokQuotaFetchAt) < 5000) {
+      return Promise.resolve(cur);
+    }
+    lastGrokQuotaFetchAt = now;
+    ui.grokQuotaBusy = true;
+    patchGrokQuotaBoxInDom();
+    return new Promise((resolve) => {
+      const id = ++grokQuotaSeq;
+      const timeout = setTimeout(() => {
+        if (!pendingGrokQuotaReqs.has(id)) return;
+        pendingGrokQuotaReqs.delete(id);
+        ui.grokQuotaBusy = false;
+        patchGrokQuotaBoxInDom();
+        resolve(null);
+      }, 10000);
+      pendingGrokQuotaReqs.set(id, { timeout, resolve });
+      window.postMessage({ source: 'xguru:grok-quota-req', id }, location.origin);
+    });
+  }
 
   function isRateLimited(now) {
     return !!(acct && acct.rateLimitUntil && acct.rateLimitUntil > (now || Date.now()));
   }
 
   async function ingestTimeline(msg) {
-    if (!handle || !acct || !R || !msg || !msg.body) return;
+    if (!msg || !msg.body) return;
     let json;
     try {
       json = JSON.parse(msg.body);
     } catch (e) {
       return;
     }
+    indexTweetGraphFromJson(json);
     const now = Date.now();
-    const tweets = R.extractTimelineTweets(json);
+    const tweets = R ? R.extractTimelineTweets(json) : [];
+    if (recordFeedMetrics(tweets)) scheduleTimelineScan();
+    if (!handle || !acct || !R) return;
     const hasRateWarn = msg.rateRemaining != null && Number.isFinite(Number(msg.rateRemaining)) && Number(msg.rateRemaining) <= 2;
     if (!tweets.length && !msg.tpl && !hasRateWarn) return;
 
@@ -698,12 +825,14 @@
       const id = ++bmSeq;
       ui.bmFetchingHandle = bmHandle;
       renderSoon();
+      if (ui.replyGuard && ui.replyGuard.settingsModalOpen) renderRgModalPortal();
       const timeout = setTimeout(() => {
         pendingBmFetches.delete(id);
         if (ui.bmFetchingHandle && ui.bmFetchingHandle.toLowerCase() === bmHandle.toLowerCase()) {
           ui.bmFetchingHandle = null;
         }
         renderSoon();
+        if (ui.replyGuard && ui.replyGuard.settingsModalOpen) renderRgModalPortal();
         resolve({ ok: false, status: 0 });
       }, 20000);
       pendingBmFetches.set(id, { resolve, timeout, handle: bmHandle });
@@ -750,6 +879,7 @@
       });
     }
     renderSoon();
+    if (ui.replyGuard && ui.replyGuard.settingsModalOpen) renderRgModalPortal();
     req.resolve(msg);
   }
 
@@ -795,23 +925,276 @@
     if (ui.collapsed || ui.showSettings || ui.onboardModal || ui.celebrateModal || ui.exposureModal) return;
     if (ui.copilot && ui.copilot.open) return;
     const now = Date.now();
-    const hit = C.shouldAutoPeek({ acct, radar: acct.radar, settings, now });
+    const tz = currentTz();
+    const hit = C.shouldAutoPeek({ acct, radar: acct.radar, settings, now, tz });
     if (!hit) return;
-    acct = await S.update(handle, (a) => { C.markPeekShown(a, hit.id, now); });
+    acct = await S.update(handle, (a) => { C.markPeekShown(a, hit.id, now, tz); });
     openCopilotForSource(Object.assign({}, hit, { sourceType: 'radar', isAutoPeek: true }), settings.copilotTemplate || 'contrarian');
   }
 
-  function openCopilotForSource(srcObj, templateId) {
+  let copilotReqSeq = 0;
+  let tweetCtxSeq = 0;
+  const pendingTweetCtxReqs = new Map();
+  const tweetMetaCache = new Map();
+  const TWEET_META_CACHE_MAX = 400;
+  const FEED_METRICS_CACHE_MAX = 1500;
+  const feedMetricsCache = new Map();
+  const BREAKDOWN_CACHE_MAX = 60;
+  const breakdownCache = new Map();
+
+  function recordFeedMetrics(tweets) {
+    if (!Array.isArray(tweets) || !tweets.length) return false;
+    let changed = false;
+    for (const t of tweets) {
+      if (!t || !t.id) continue;
+      const id = String(t.id);
+      const views = Math.max(0, Number(t.views) || 0);
+      const createdAt = Number(t.createdAt) || 0;
+      if (!views || !createdAt) continue;
+      const prev = feedMetricsCache.get(id);
+      if (prev) feedMetricsCache.delete(id);
+      const merged = {
+        id,
+        authorHandle: t.authorHandle || (prev && prev.authorHandle) || '',
+        authorName: t.authorName || (prev && prev.authorName) || '',
+        text: (t.text && (!prev || !prev.text || t.text.length >= prev.text.length)) ? t.text : (prev && prev.text) || '',
+        translatedText: t.translatedText || (prev && prev.translatedText) || '',
+        translatedLang: t.translatedLang || (prev && prev.translatedLang) || '',
+        views: Math.max(prev ? prev.views : 0, views),
+        likes: Math.max(prev ? prev.likes : 0, Math.max(0, Number(t.likes) || 0)),
+        retweets: Math.max(prev ? prev.retweets : 0, Math.max(0, Number(t.retweets) || 0)),
+        replies: Math.max(prev ? prev.replies : 0, Math.max(0, Number(t.replies) || 0)),
+        bookmarks: Math.max(prev ? prev.bookmarks : 0, Math.max(0, Number(t.bookmarks) || 0)),
+        createdAt: createdAt || (prev && prev.createdAt) || 0,
+        quotedStatusId: String(t.quotedStatusId || (prev && prev.quotedStatusId) || ''),
+        fromGraphql: true,
+      };
+      feedMetricsCache.set(id, merged);
+      changed = true;
+    }
+    while (feedMetricsCache.size > FEED_METRICS_CACHE_MAX) {
+      const oldestKey = feedMetricsCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      feedMetricsCache.delete(oldestKey);
+    }
+    return changed;
+  }
+
+  function cacheTweetMetaNode(node) {
+    if (!node || !node.id) return;
+    const id = String(node.id);
+    const prev = tweetMetaCache.get(id);
+    if (prev) tweetMetaCache.delete(id);
+    tweetMetaCache.set(id, Object.assign({}, prev || {}, node, {
+      text: node.text || (prev && prev.text) || '',
+      translatedText: node.translatedText || (prev && prev.translatedText) || '',
+      translatedLang: node.translatedLang || (prev && prev.translatedLang) || '',
+      authorHandle: node.authorHandle || (prev && prev.authorHandle) || '',
+      authorName: node.authorName || (prev && prev.authorName) || '',
+      inReplyToStatusId: node.inReplyToStatusId || (prev && prev.inReplyToStatusId) || '',
+      inReplyToScreenName: node.inReplyToScreenName || (prev && prev.inReplyToScreenName) || '',
+      conversationId: node.conversationId || (prev && prev.conversationId) || '',
+      quotedStatusId: node.quotedStatusId || (prev && prev.quotedStatusId) || '',
+    }));
+    while (tweetMetaCache.size > TWEET_META_CACHE_MAX) {
+      const oldestKey = tweetMetaCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      tweetMetaCache.delete(oldestKey);
+    }
+  }
+
+  function indexTweetGraphFromJson(json) {
+    if (!C || typeof C.extractTweetGraphFromJson !== 'function' || !json) return null;
+    const graph = C.extractTweetGraphFromJson(json);
+    if (graph && graph.byId && typeof graph.byId.forEach === 'function') {
+      graph.byId.forEach((node) => cacheTweetMetaNode(node));
+    }
+    return graph;
+  }
+
+  async function ingestTweetContextCapture(msg) {
+    if (!msg || !msg.body) return;
+    let json;
+    try {
+      json = JSON.parse(msg.body);
+    } catch (e) {
+      return;
+    }
+    indexTweetGraphFromJson(json);
+    if (R && typeof R.extractTimelineTweets === 'function') {
+      if (recordFeedMetrics(R.extractTimelineTweets(json))) scheduleTimelineScan();
+    }
+    if (msg.tpl && (msg.op === 'TweetDetail' || msg.op === 'TweetResultByRestId' || msg.op === 'NotificationsTimeline') && handle && acct) {
+      try {
+        acct = await S.update(handle, (a) => {
+          a.gqlTemplates = Object.assign({}, a.gqlTemplates, { [msg.op]: msg.tpl });
+        });
+      } catch (e) { /* 模板缓存失败不影响主流程 */ }
+    }
+    if (msg.op && /^Notifications/i.test(msg.op)) {
+      scheduleReplyGuardAutoCheck(1400);
+    }
+  }
+
+  function requestTweetContextFromTap(tweetId, parentTweetId) {
+    return new Promise((resolve) => {
+      if (!tweetId && !parentTweetId) {
+        resolve({ ok: false, reason: 'missing_id' });
+        return;
+      }
+      const id = ++tweetCtxSeq;
+      const timeout = setTimeout(() => {
+        pendingTweetCtxReqs.delete(id);
+        resolve({ ok: false, timedOut: true, reason: 'timeout' });
+      }, 4500);
+      pendingTweetCtxReqs.set(id, { resolve, timeout });
+      const targetLang = V.resolveLang(settings && settings.lang);
+      window.postMessage({
+        source: 'xguru:tweet-ctx-req',
+        id,
+        tweetId: tweetId ? String(tweetId) : '',
+        parentTweetId: parentTweetId ? String(parentTweetId) : '',
+        templates: (acct && acct.gqlTemplates) || {},
+        targetLang,
+      }, location.origin);
+    });
+  }
+
+  function applyResolvedThreadToSource(src, resolved) {
+    if (!src || !resolved) return;
+    const f = resolved.focalUpdate;
+    if (f) {
+      if (f.text && (!src.text || f.text.length > src.text.length)) src.text = f.text;
+      if (f.translatedText && !src.translatedText) src.translatedText = f.translatedText;
+      if (f.translatedLang && !src.translatedLang) src.translatedLang = f.translatedLang;
+      if (f.inReplyToStatusId && !src.inReplyToStatusId) src.inReplyToStatusId = f.inReplyToStatusId;
+      if (f.conversationId && !src.conversationId) src.conversationId = f.conversationId;
+    }
+    if (Array.isArray(resolved.threadContext) && resolved.threadContext.length) {
+      src.threadContext = resolved.threadContext;
+    }
+  }
+
+  async function ensureReplyThreadContext(cp) {
+    if (!cp || !cp.source || !C || typeof C.resolveThreadContext !== 'function') return;
+    const src = cp.source;
+    const syncResolved = C.resolveThreadContext(src.id, {
+      graphMap: tweetMetaCache,
+      acct,
+      domAncestors: src.threadContext,
+    });
+    applyResolvedThreadToSource(src, syncResolved);
+    if (Array.isArray(src.threadContext) && src.threadContext.length) {
+      cp.contextAttempted = true;
+      return;
+    }
+    if (!src.id || isRateLimited()) {
+      cp.contextAttempted = true;
+      return;
+    }
+    cp.contextAttempted = true;
+    cp.contextLoading = true;
+    renderCopilotUi();
+    let res = null;
+    try {
+      res = await requestTweetContextFromTap(src.id, src.inReplyToStatusId || '');
+    } catch (e) {
+      res = null;
+    }
+    if (res && res.ok && res.body) {
+      let json = null;
+      try {
+        json = JSON.parse(res.body);
+      } catch (e) { json = null; }
+      if (json) {
+        const graph = indexTweetGraphFromJson(json);
+        if (res.tpl && (res.op === 'TweetDetail' || res.op === 'TweetResultByRestId') && handle && acct) {
+          try {
+            acct = await S.update(handle, (a) => {
+              a.gqlTemplates = Object.assign({}, a.gqlTemplates, { [res.op]: res.tpl });
+            });
+          } catch (e) { /* 忽略 */ }
+        }
+        const fetchedResolved = C.resolveThreadContext(src.id, {
+          graphMap: tweetMetaCache,
+          acct,
+          domAncestors: src.threadContext,
+          orderedIds: graph && graph.orderedIds,
+        });
+        applyResolvedThreadToSource(src, fetchedResolved);
+      }
+    }
+    cp.contextLoading = false;
+    if (ui.copilot === cp) renderCopilotUi();
+  }
+
+  function renderCopilotUi() {
+    if (isPanelAllowed() && handle && acct && settings) renderSoon();
+    else renderCopilotPortal();
+  }
+
+  function resolveInitialVoiceHandle(requestedVoice) {
+    const bms = (acct && acct.benchmarks && Array.isArray(acct.benchmarks.list)) ? acct.benchmarks.list : [];
+    const cand = requestedVoice != null
+      ? String(requestedVoice).replace(/^@+/, '').trim()
+      : String((settings && settings.copilotVoiceHandle) || '').replace(/^@+/, '').trim();
+    if (!cand) return '';
+    const hit = bms.find((b) => b && String(b.handle || '').toLowerCase() === cand.toLowerCase());
+    return hit ? hit.handle : '';
+  }
+
+  function focusTopicInputAtEnd() {
+    const scope = copilotShadow || shadow;
+    const inp = scope && scope.querySelector('.cp-topic-inp');
+    if (!inp || typeof inp.focus !== 'function') return;
+    inp.focus();
+    const end = String(inp.value || '').length;
+    if (typeof inp.setSelectionRange === 'function') {
+      try { inp.setSelectionRange(end, end); } catch (e) { /* 忽略 */ }
+    }
+    inp.scrollLeft = inp.scrollWidth;
+  }
+
+  function openCopilotForSource(srcObj, templateId, opts) {
     if (!srcObj || !C) return;
-    const tpl = templateId || (settings && settings.copilotTemplate) || 'contrarian';
+    const o = opts || {};
+    const mode = (o.mode === 'reply' || srcObj.isReply) ? 'reply' : 'post';
+    const freeWrite = Boolean(o.freeWrite);
+    const voiceHandle = resolveInitialVoiceHandle(o.voiceHandle);
+    const tpl = templateId || (mode === 'reply'
+      ? ((settings && settings.copilotReplyTemplate) || 'witty')
+      : (voiceHandle ? 'voice_native' : ((settings && settings.copilotTemplate) || 'contrarian')));
+    const initTopic = o.topic != null
+      ? (typeof C.normalizeTopic === 'function' ? C.normalizeTopic(o.topic) : String(o.topic || '').replace(/\s+/g, ' ').trim())
+      : '';
+    const initIdea = o.idea != null
+      ? (typeof C.normalizeIdea === 'function' ? C.normalizeIdea(o.idea) : String(o.idea || '').replace(/\r\n?/g, '\n').trim())
+      : '';
     ui.copilot = {
       open: true,
+      mode,
+      freeWrite,
+      fromBreakdown: Boolean(o.fromBreakdown),
+      replyTargetEl: o.replyTargetEl || null,
+      inlineComposerEl: o.inlineComposerEl || null,
       reqId: 0,
       source: srcObj,
+      voiceHandle,
+      generatedVoiceHandle: '',
+      draftCache: {},
+      voiceSyncing: false,
+      quickVoiceOpen: false,
+      quickVoiceDraft: '',
+      quickVoiceError: '',
+      contextLoading: false,
+      contextPromise: null,
+      contextAttempted: false,
       templateId: tpl,
       generatedTemplateId: '',
-      idea: '',
+      idea: initIdea,
       generatedIdea: '',
+      topic: initTopic,
+      generatedTopic: '',
       loading: false,
       text: '',
       drafts: [],
@@ -821,14 +1204,692 @@
       error: '',
       needWarmup: false,
       fillNote: '',
+      fillNoteKind: '',
+      publishing: false,
       userEdited: false,
       personaOpen: false,
       personaDraft: null,
+      muteMenuOpen: false,
     };
     renderSoon();
     if (!isPanelAllowed() || !handle || !acct || !settings) {
       renderCopilotPortal();
     }
+    if (mode === 'reply' && srcObj.id) {
+      ui.copilot.contextPromise = ensureReplyThreadContext(ui.copilot);
+    }
+    if (freeWrite && voiceHandle && B) {
+      const bm = B.findBenchmark(acct, voiceHandle);
+      if (bm && (!Array.isArray(bm.posts) || !bm.posts.length || !B.isCacheFresh(bm, Date.now())) && !isRateLimited()) {
+        fetchBenchmarkOne(bm.handle);
+      }
+    }
+    if ((freeWrite || o.fromBreakdown) && typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(() => focusTopicInputAtEnd());
+    }
+    if (!settings || settings.aiProvider !== 'openai-compatible' && settings.aiProvider !== 'xguru-pro') {
+      refreshGrokQuota(false);
+    }
+  }
+
+  function openBreakdownForSource(srcObj, insight) {
+    if (!srcObj || !C) return;
+    const tid = srcObj.id ? String(srcObj.id) : '';
+    const cached = tid ? breakdownCache.get(tid) : null;
+    ui.copilot = {
+      open: true,
+      mode: 'breakdown',
+      freeWrite: false,
+      fromBreakdown: false,
+      replyTargetEl: null,
+      inlineComposerEl: null,
+      reqId: 0,
+      source: Object.assign({}, srcObj, { sourceType: srcObj.sourceType || 'timeline' }),
+      insight: insight || null,
+      breakdown: cached ? Object.assign({}, cached) : null,
+      voiceHandle: '',
+      generatedVoiceHandle: '',
+      draftCache: {},
+      voiceSyncing: false,
+      quickVoiceOpen: false,
+      quickVoiceDraft: '',
+      quickVoiceError: '',
+      contextLoading: false,
+      contextPromise: null,
+      contextAttempted: false,
+      templateId: (settings && settings.copilotTemplate) || 'contrarian',
+      generatedTemplateId: '',
+      idea: '',
+      generatedIdea: '',
+      topic: '',
+      generatedTopic: '',
+      loading: !cached,
+      text: '',
+      drafts: [],
+      angles: [],
+      draftIdx: 0,
+      reason: '',
+      error: '',
+      needWarmup: false,
+      fillNote: '',
+      fillNoteKind: '',
+      publishing: false,
+      userEdited: false,
+      personaOpen: false,
+      personaDraft: null,
+      muteMenuOpen: false,
+    };
+    renderSoon();
+    if (!isPanelAllowed() || !handle || !acct || !settings) {
+      renderCopilotPortal();
+    }
+    if (!cached) generateCopilotBreakdown(false);
+    if (!settings || (settings.aiProvider !== 'openai-compatible' && settings.aiProvider !== 'xguru-pro')) {
+      refreshGrokQuota(false);
+    }
+  }
+
+  async function generateCopilotBreakdown(forceRegen) {
+    if (!ui.copilot || !ui.copilot.open || ui.copilot.mode !== 'breakdown' || !C) return;
+    const cp = ui.copilot;
+    const tid = cp.source && cp.source.id ? String(cp.source.id) : '';
+    if (!forceRegen && tid && breakdownCache.has(tid)) {
+      cp.breakdown = Object.assign({}, breakdownCache.get(tid));
+      cp.loading = false;
+      cp.error = '';
+      renderCopilotUi();
+      return;
+    }
+    const lang = V.resolveLang(settings && settings.lang);
+    const reqId = ++copilotReqSeq;
+    cp.reqId = reqId;
+    cp.loading = true;
+    cp.error = '';
+    cp.needWarmup = false;
+    cp.fillNote = '';
+    cp.fillNoteKind = '';
+    cp.breakdown = null;
+    renderCopilotUi();
+
+    const prompt = C.buildBreakdownPrompt({
+      sourceTweet: cp.source,
+      insight: cp.insight,
+      lang,
+    });
+    const res = await callAiProvider(prompt, {
+      timeoutMs: 45000,
+      onProgress: (partialText) => {
+        if (!ui.copilot || ui.copilot.reqId !== reqId || ui.copilot.mode !== 'breakdown' || !C) return;
+        const parsed = C.parseBreakdownResponse(partialText);
+        if (parsed && (parsed.hook || parsed.why || parsed.formula || parsed.reuse || parsed.raw)) {
+          ui.copilot.breakdown = parsed;
+        }
+      },
+    });
+    if (!ui.copilot || ui.copilot.reqId !== reqId || ui.copilot.mode !== 'breakdown' || !C) return;
+    ui.copilot.loading = false;
+    if (!res || !res.ok) {
+      ui.copilot.error = (res && res.error) || V.L('拆解失败，请稍后重试', 'Breakdown failed, please retry');
+      ui.copilot.needWarmup = Boolean(res && res.needWarmup);
+    } else {
+      const parsed = C.parseBreakdownResponse(res.text);
+      if (!parsed || (!parsed.hook && !parsed.why && !parsed.formula && !parsed.reuse && !parsed.raw)) {
+        ui.copilot.error = V.L('未能解析出拆解内容，请点重试', 'Could not parse breakdown, please retry');
+      } else {
+        ui.copilot.breakdown = parsed;
+        if (tid) {
+          if (breakdownCache.has(tid)) breakdownCache.delete(tid);
+          breakdownCache.set(tid, Object.assign({}, parsed));
+          while (breakdownCache.size > BREAKDOWN_CACHE_MAX) {
+            const oldestKey = breakdownCache.keys().next().value;
+            if (oldestKey === undefined) break;
+            breakdownCache.delete(oldestKey);
+          }
+        }
+      }
+    }
+    renderCopilotUi();
+  }
+
+  function formatBreakdownCopyText(bd) {
+    if (!bd) return '';
+    const parts = [];
+    if (bd.hook) parts.push(`${V.L('🎣 开头钩子', '🎣 Opening Hook')}\n${bd.hook}`);
+    if (bd.why) parts.push(`${V.L('🔥 爆点归因', '🔥 Why It Works')}\n${bd.why}`);
+    if (bd.formula) parts.push(`${V.L('📐 结构公式', '📐 Formula')}\n${bd.formula}`);
+    if (bd.reuse) parts.push(`${V.L('✨ 可复用切入', '✨ Reusable Angle')}\n${bd.reuse}`);
+    if (!parts.length && bd.raw) parts.push(bd.raw);
+    return parts.join('\n\n');
+  }
+
+  let rgFetchSeq = 0;
+  let rgSendSeq = 0;
+  let rgScanSeq = 0;
+  let rgAutoTimer = null;
+  let rgLastAutoCheckAt = 0;
+  const pendingRgFetchReqs = new Map();
+  const pendingRgSendReqs = new Map();
+
+  function requestReplyGuardFetch() {
+    return new Promise((resolve) => {
+      const id = ++rgFetchSeq;
+      const timeout = setTimeout(() => {
+        pendingRgFetchReqs.delete(id);
+        resolve({ ok: false, timedOut: true, reason: 'timeout' });
+      }, 9000);
+      pendingRgFetchReqs.set(id, { resolve, timeout });
+      const targetLang = V.resolveLang(settings && settings.lang);
+      window.postMessage({
+        source: 'xguru:reply-guard-fetch-req',
+        id,
+        templates: (acct && acct.gqlTemplates) || {},
+        targetLang,
+      }, location.origin);
+    });
+  }
+
+  function requestReplyGuardSend(replyToId, text) {
+    return new Promise((resolve) => {
+      const id = ++rgSendSeq;
+      const timeout = setTimeout(() => {
+        pendingRgSendReqs.delete(id);
+        resolve({ ok: false, timedOut: true, error: V.L('发送超时，请重试', 'Send timed out') });
+      }, 15000);
+      pendingRgSendReqs.set(id, { resolve, timeout });
+      const targetLang = V.resolveLang(settings && settings.lang);
+      window.postMessage({
+        source: 'xguru:reply-guard-send-req',
+        id,
+        replyToId: String(replyToId || ''),
+        text: String(text || ''),
+        targetLang,
+      }, location.origin);
+    });
+  }
+
+  const sharedAiBrain = AB && typeof AB.createBrain === 'function'
+    ? AB.createBrain({
+      getSettings: () => settings || S.DEFAULT_SETTINGS,
+      loadProToken: () => (S.loadProToken ? S.loadProToken() : Promise.resolve('')),
+      loadAiKey: () => (S.loadAiKey ? S.loadAiKey() : Promise.resolve('')),
+      sendRuntimeMessage: (msg) => new Promise((resolve) => {
+        if (typeof chrome === 'undefined' || !chrome.runtime || !chrome.runtime.sendMessage) {
+          resolve({ ok: false, error: 'runtime_unavailable' });
+          return;
+        }
+        chrome.runtime.sendMessage(msg, resolve);
+      }),
+      callGrok: (prompt, o) => new Promise((resolve) => {
+        const id = ++grokSeq;
+        const timeoutMs = Number(o && o.timeoutMs) || 45000;
+        const timeout = setTimeout(() => {
+          const pReq = pendingGrokReqs.get(id);
+          if (!pReq) return;
+          pendingGrokReqs.delete(id);
+          resolve({ ok: false, timedOut: true, error: V.L('Grok 响应超时，请稍后重试', 'Grok timed out, please retry') });
+        }, timeoutMs);
+        pendingGrokReqs.set(id, {
+          timeout,
+          onProgress: o && typeof o.onProgress === 'function' ? o.onProgress : null,
+          resolve,
+        });
+        window.postMessage({ source: 'xguru:grok-req', id, prompt, temporaryChat: true }, location.origin);
+      }),
+      L: (...args) => V.L(...args),
+    })
+    : null;
+
+  function callAiProvider(prompt, opts) {
+    if (sharedAiBrain) return sharedAiBrain.generate(prompt, opts);
+    return Promise.resolve({ ok: false, error: V.L('AI 大脑模块未就绪', 'AI Brain unavailable') });
+  }
+
+  function cacheCurrentCopilotDraft() {
+    const cp = ui.copilot;
+    if (!cp || !C || !cp.generatedTemplateId) return;
+    const list = Array.isArray(cp.drafts) ? cp.drafts : [];
+    if (!list.length) return;
+    const isReplyMode = cp.mode === 'reply' || Boolean(cp.source && cp.source.isReply);
+    const key = C.buildDraftCacheKey({
+      mode: isReplyMode ? 'reply' : 'post',
+      voiceHandle: cp.generatedVoiceHandle || '',
+      templateId: cp.generatedTemplateId,
+      idea: cp.generatedIdea || '',
+      topic: cp.generatedTopic || '',
+    });
+    if (!cp.draftCache || typeof cp.draftCache !== 'object') cp.draftCache = {};
+    cp.draftCache[key] = {
+      drafts: list.slice(),
+      angles: Array.isArray(cp.angles) ? cp.angles.slice() : [],
+      reason: cp.reason || '',
+      draftIdx: Number(cp.draftIdx) || 0,
+      text: String(list[Number(cp.draftIdx) || 0] || cp.text || ''),
+      generatedTemplateId: cp.generatedTemplateId,
+      generatedVoiceHandle: cp.generatedVoiceHandle || '',
+      generatedIdea: cp.generatedIdea || '',
+      generatedTopic: cp.generatedTopic || '',
+    };
+  }
+
+  function tryRestoreCachedDraft() {
+    const cp = ui.copilot;
+    if (!cp || !C || !cp.draftCache) return false;
+    const isReplyMode = cp.mode === 'reply' || Boolean(cp.source && cp.source.isReply);
+    const key = C.buildDraftCacheKey({
+      mode: isReplyMode ? 'reply' : 'post',
+      voiceHandle: cp.voiceHandle || '',
+      templateId: cp.templateId,
+      idea: cp.idea || '',
+      topic: cp.topic || '',
+    });
+    const hit = cp.draftCache[key];
+    if (!hit || !Array.isArray(hit.drafts) || !hit.drafts.length) return false;
+    cp.drafts = hit.drafts.slice();
+    cp.angles = Array.isArray(hit.angles) ? hit.angles.slice() : [];
+    cp.draftIdx = Math.max(0, Math.min(hit.drafts.length - 1, Number(hit.draftIdx) || 0));
+    cp.text = hit.drafts[cp.draftIdx] || hit.text || hit.drafts[0];
+    cp.reason = hit.reason || '';
+    cp.generatedTemplateId = hit.generatedTemplateId;
+    cp.generatedVoiceHandle = hit.generatedVoiceHandle || '';
+    cp.generatedIdea = hit.generatedIdea || '';
+    cp.generatedTopic = hit.generatedTopic || '';
+    cp.error = '';
+    cp.needWarmup = false;
+    cp.userEdited = false;
+    return true;
+  }
+
+  async function switchCopilotVoice(rawHandle, opts) {
+    if (!ui.copilot || ui.copilot.loading) return;
+    const o = opts || {};
+    const cp = ui.copilot;
+    cacheCurrentCopilotDraft();
+    const cleanHandle = rawHandle ? resolveInitialVoiceHandle(rawHandle) : '';
+    cp.voiceHandle = cleanHandle;
+    cp.quickVoiceError = '';
+    if (!o.keepQuickOpen) cp.quickVoiceOpen = false;
+    const isReplyMode = cp.mode === 'reply' || Boolean(cp.source && cp.source.isReply);
+    if (!isReplyMode) {
+      if (!cleanHandle && cp.templateId === 'voice_native') {
+        cp.templateId = (settings && settings.copilotTemplate) || 'contrarian';
+      } else if (cleanHandle && !cp.generatedTemplateId) {
+        cp.templateId = 'voice_native';
+      }
+    }
+    tryRestoreCachedDraft();
+    settings = await S.saveSettings({ copilotVoiceHandle: cleanHandle });
+    renderCopilotUi();
+    if (cleanHandle && B) {
+      const bm = B.findBenchmark(acct, cleanHandle);
+      if (bm && (!Array.isArray(bm.posts) || !bm.posts.length || !B.isCacheFresh(bm, Date.now())) && !isRateLimited() && ui.bmFetchingHandle !== bm.handle) {
+        fetchBenchmarkOne(bm.handle);
+      }
+    }
+  }
+
+  async function extractStyleCardForBenchmark(bmHandle) {
+    if (!handle || !acct || !B || !C || !bmHandle || ui.bmStyleBusyHandle) return;
+    let bm = B.findBenchmark(acct, bmHandle);
+    if (!bm) return;
+    ui.bmStyleBusyHandle = bm.handle;
+    ui.bmStyleError = '';
+    renderSoon();
+    renderCopilotPortal();
+    if (ui.replyGuard && ui.replyGuard.settingsModalOpen) renderRgModalPortal();
+    if ((!Array.isArray(bm.posts) || !bm.posts.length) && !isRateLimited()) {
+      await fetchBenchmarkOne(bm.handle);
+      bm = B.findBenchmark(acct, bm.handle);
+    }
+    const samplePack = bm ? B.extractBenchmarkVoiceSamples(bm, { now: Date.now() }) : null;
+    if (!samplePack || !samplePack.samples.length) {
+      ui.bmStyleBusyHandle = null;
+      ui.bmStyleError = (bm && bm.lastError) || V.L('暂无足够近期推文，请先刷新该账号后再试', 'Not enough recent posts — refresh first');
+      renderSoon();
+      renderCopilotPortal();
+      if (ui.replyGuard && ui.replyGuard.settingsModalOpen) renderRgModalPortal();
+      return;
+    }
+    const lang = V.resolveLang(settings && settings.lang);
+    const prompt = C.buildStyleCardPrompt(bm, samplePack, lang);
+    const res = await callAiProvider(prompt, { timeoutMs: 45000 });
+    ui.bmStyleBusyHandle = null;
+    if (!res || !res.ok) {
+      ui.bmStyleError = (res && res.error) || V.L('风格卡提炼失败，请稍后重试', 'Style card extraction failed');
+    } else {
+      const cardText = C.parseStyleCardResponse(res.text);
+      if (!cardText) {
+        ui.bmStyleError = V.L('未能解析出有效风格卡，请重试', 'Could not parse style card, please retry');
+      } else {
+        acct = await S.update(handle, (a) => {
+          B.saveBenchmarkStyleCard(a, bm.handle, cardText, {
+            now: Date.now(),
+            sampleCount: samplePack.samples.length,
+            isEdited: false,
+          });
+        });
+        ui.bmStyleError = '';
+        scheduleAutoCloudSync();
+      }
+    }
+    renderSoon();
+    renderCopilotPortal();
+    if (ui.replyGuard && ui.replyGuard.settingsModalOpen) renderRgModalPortal();
+  }
+
+  const formulaFailUntil = new Map();
+  let formulaDebounceTimer = 0;
+
+  let proAutoSyncTimer = 0;
+  let lastAutoCloudPushAt = 0;
+  let proBootSyncDone = false;
+
+  function buildProSyncPayload() {
+    if (!acct) return null;
+    const bms = (acct.benchmarks && Array.isArray(acct.benchmarks.list)) ? acct.benchmarks.list.slice(0, 60) : [];
+    return {
+      handle: acct.handle || '',
+      benchmarks: bms.map((item) => ({
+        handle: item.handle,
+        name: item.name,
+        avatar: item.avatar,
+        track: item.track,
+        addedAt: item.addedAt,
+        styleCard: item.styleCard || null,
+      })),
+      settings: {
+        copilotPersona: (settings && settings.copilotPersona) || '',
+        copilotVoiceHandle: (settings && settings.copilotVoiceHandle) || '',
+        copilotTemplate: (settings && settings.copilotTemplate) || 'contrarian',
+        copilotReplyTemplate: (settings && settings.copilotReplyTemplate) || 'witty',
+      },
+    };
+  }
+
+  function runProCloudPush({ silent = false } = {}) {
+    return new Promise(async (resolve) => {
+      if (!S.loadProToken || !acct) return resolve(false);
+      const token = await S.loadProToken();
+      if (!token) return resolve(false);
+      const payload = buildProSyncPayload();
+      if (!payload) return resolve(false);
+      ui.proSyncing = true;
+      if (!silent) {
+        ui.proBusy = true;
+        ui.proErr = false;
+        ui.proNote = '';
+      }
+      renderSoon();
+      chrome.runtime.sendMessage({ type: 'xguru:pro-sync-push', token, payload }, async (res) => {
+        ui.proSyncing = false;
+        if (!silent) ui.proBusy = false;
+        if (!res || !res.ok || !res.data) {
+          if (!silent) {
+            ui.proErr = true;
+            ui.proNote = (res && res.error) || V.L('云端备份失败，请稍后重试', 'Cloud backup failed');
+          }
+          renderSoon();
+          return resolve(false);
+        }
+        lastAutoCloudPushAt = Date.now();
+        settings = await S.saveSettings({ proSyncedAt: res.data.updatedAt || new Date().toISOString() });
+        if (!silent) {
+          ui.proErr = false;
+          ui.proNote = V.L(`已备份 ${res.data.count || 0} 个对标分身与设置到云端`, `Backed up ${res.data.count || 0} benchmarks & settings`);
+        }
+        renderSoon();
+        resolve(true);
+      });
+    });
+  }
+
+  function runProCloudPull({ silent = false, prefixNote = '' } = {}) {
+    return new Promise(async (resolve) => {
+      if (!S.loadProToken || !B || !handle || !acct) return resolve(false);
+      const token = await S.loadProToken();
+      if (!token) return resolve(false);
+      ui.proSyncing = true;
+      if (!silent) {
+        ui.proBusy = true;
+        ui.proErr = false;
+        ui.proNote = '';
+      }
+      renderSoon();
+      chrome.runtime.sendMessage({ type: 'xguru:pro-sync-pull', token }, async (res) => {
+        ui.proSyncing = false;
+        if (!silent) ui.proBusy = false;
+        if (!res || !res.ok || !res.data || !res.data.data) {
+          if (!silent) {
+            ui.proErr = true;
+            ui.proNote = (res && res.error) || V.L('云端暂无备份记录', 'No cloud backup found yet');
+          }
+          renderSoon();
+          return resolve(false);
+        }
+        const remote = res.data.data;
+        const now = Date.now();
+        let restored = 0;
+        acct = await S.update(handle, (a) => {
+          for (const rb of (remote.benchmarks || [])) {
+            if (!rb || !rb.handle) continue;
+            B.addBenchmark(a, { handle: rb.handle, name: rb.name, avatar: rb.avatar, track: rb.track }, rb.addedAt || now);
+            if (rb.styleCard && rb.styleCard.text) {
+              const cur = B.findBenchmark(a, rb.handle);
+              if (!cur || !cur.styleCard || !cur.styleCard.text) {
+                B.saveBenchmarkStyleCard(a, rb.handle, rb.styleCard.text, { now, model: rb.styleCard.model || 'sync' });
+              }
+            }
+            restored++;
+          }
+        });
+        if (remote.settings && typeof remote.settings === 'object') {
+          settings = await S.saveSettings({
+            copilotPersona: remote.settings.copilotPersona || settings.copilotPersona || '',
+            copilotVoiceHandle: remote.settings.copilotVoiceHandle || settings.copilotVoiceHandle || '',
+            copilotTemplate: remote.settings.copilotTemplate || settings.copilotTemplate || 'contrarian',
+            copilotReplyTemplate: remote.settings.copilotReplyTemplate || settings.copilotReplyTemplate || 'witty',
+            proSyncedAt: remote.updatedAt || new Date().toISOString(),
+          });
+        } else {
+          settings = await S.saveSettings({ proSyncedAt: remote.updatedAt || new Date().toISOString() });
+        }
+        if (!silent) {
+          ui.proErr = false;
+          ui.proNote = prefixNote
+            ? `${prefixNote}（${V.L(`${restored} 个对标分身与设置`, `${restored} benchmarks & settings`)}）`
+            : V.L(`已从云端恢复 ${restored} 个对标分身与写作设置`, `Restored ${restored} benchmarks & settings`);
+        }
+        renderSoon();
+        resolve(true);
+      });
+    });
+  }
+
+  function scheduleAutoCloudSync(delayMs = 15000) {
+    if (!settings || !settings.proActive || !S.loadProToken || !acct) return;
+    clearTimeout(proAutoSyncTimer);
+    const wait = Math.max(delayMs, lastAutoCloudPushAt ? Math.max(0, 90000 - (Date.now() - lastAutoCloudPushAt)) : 0);
+    proAutoSyncTimer = setTimeout(() => {
+      proAutoSyncTimer = 0;
+      if (settings && settings.proActive) runProCloudPush({ silent: true });
+    }, wait);
+  }
+
+  function maybeBootCloudSync() {
+    if (proBootSyncDone || !settings || !settings.proActive || !acct || !handle) return;
+    proBootSyncDone = true;
+    const localCount = (acct.benchmarks && Array.isArray(acct.benchmarks.list)) ? acct.benchmarks.list.length : 0;
+    if (localCount === 0) {
+      setTimeout(() => runProCloudPull({ silent: true }), 2200);
+      return;
+    }
+    const lastMs = settings.proSyncedAt ? Date.parse(settings.proSyncedAt) : 0;
+    if (!lastMs || Date.now() - lastMs > 30 * 60000) {
+      scheduleAutoCloudSync(4500);
+    }
+  }
+
+  async function loadOfficialPacksCatalog({ force = false } = {}) {
+    const isPro = Boolean(settings && settings.proActive);
+    const wantMode = isPro ? 'pro' : 'preview';
+    if (!force && Array.isArray(ui.officialPacks) && ui.officialPacks.length && ui.officialPacksMode === wantMode) {
+      return ui.officialPacks;
+    }
+    ui.officialPacksLoading = true;
+    ui.officialPacksError = '';
+    renderSoon();
+    const token = isPro && S.loadProToken ? await S.loadProToken() : '';
+    if (isPro && token) {
+      return new Promise((resolve) => {
+        chrome.runtime.sendMessage({ type: 'xguru:pro-packs-list', token }, (res) => {
+          ui.officialPacksLoading = false;
+          if (res && res.ok && res.data && Array.isArray(res.data.packs)) {
+            ui.officialPacks = res.data.packs;
+            ui.officialPacksVersion = res.data.version || '';
+            ui.officialPacksMode = 'pro';
+            ui.officialPacksError = '';
+            renderSoon();
+            resolve(ui.officialPacks);
+            return;
+          }
+          if (res && (res.status === 401 || res.status === 403)) {
+            chrome.runtime.sendMessage({ type: 'xguru:packs-preview' }, (prevRes) => {
+              if (prevRes && prevRes.ok && prevRes.data && Array.isArray(prevRes.data.packs)) {
+                ui.officialPacks = prevRes.data.packs;
+                ui.officialPacksVersion = prevRes.data.version || '';
+                ui.officialPacksMode = 'preview';
+              } else {
+                ui.officialPacksError = (res && res.error) || V.L('拉取官方分身包失败', 'Failed to load curated packs');
+              }
+              renderSoon();
+              resolve(ui.officialPacks || []);
+            });
+            return;
+          }
+          ui.officialPacksError = (res && res.error) || V.L('拉取官方分身包失败，请稍后重试', 'Failed to load curated packs');
+          renderSoon();
+          resolve([]);
+        });
+      });
+    }
+    return new Promise((resolve) => {
+      chrome.runtime.sendMessage({ type: 'xguru:packs-preview' }, (res) => {
+        ui.officialPacksLoading = false;
+        if (!res || !res.ok || !res.data || !Array.isArray(res.data.packs)) {
+          ui.officialPacksError = (res && res.error) || V.L('拉取官方分身包预览失败', 'Failed to load curated packs preview');
+          renderSoon();
+          return resolve([]);
+        }
+        ui.officialPacks = res.data.packs;
+        ui.officialPacksVersion = res.data.version || '';
+        ui.officialPacksMode = 'preview';
+        ui.officialPacksError = '';
+        renderSoon();
+        resolve(ui.officialPacks);
+      });
+    });
+  }
+
+  function isAiProviderAutoReady() {
+    const provider = (settings && settings.aiProvider) || 'x-grok';
+    if (provider === 'xguru-pro') return !!(settings && settings.proActive);
+    if (provider === 'openai-compatible') return Boolean(String((settings && settings.aiBaseUrl) || '').trim());
+    return true;
+  }
+
+  function scheduleTopFormulaCheck(delayMs) {
+    clearTimeout(formulaDebounceTimer);
+    formulaDebounceTimer = setTimeout(() => {
+      formulaDebounceTimer = 0;
+      maybeRefreshTopFormula({ force: false });
+    }, Number.isFinite(delayMs) ? delayMs : 600);
+  }
+
+  async function maybeRefreshTopFormula(opts) {
+    const o = opts || {};
+    const force = !!o.force;
+    if (!handle || !acct || !settings || !C || !S || !isPanelAllowed()) return;
+    if (ui.formulaBusyKey) return;
+    if (!force) {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+      if (ui.collapsed || ui.showSettings || ui.showPro || ui.onboardModal || ui.celebrateModal || ui.exposureModal) return;
+      if ((settings.panelTab || 'me') !== 'me' || acct.analyticsLocked) return;
+      if (!isAiProviderAutoReady()) return;
+    }
+
+    const now = Date.now();
+    const m = V.buildModel(acct, settings, now);
+    const sliceKey = m.topFormulaKey;
+    const decision = C.shouldRefreshTopFormula({
+      entry: m.aiFormula,
+      topSig: m.topFormulaSig,
+      topCount: m.top.length,
+      now,
+      force,
+    });
+    if (!decision.refresh) return;
+    if (!force) {
+      const until = formulaFailUntil.get(sliceKey) || 0;
+      if (now < until) return;
+    }
+
+    ui.formulaBusyKey = sliceKey;
+    ui.formulaError = '';
+    ui.formulaErrorKey = '';
+    renderSoon();
+
+    const prompt = C.buildTopFormulaPrompt({
+      topPosts: m.top,
+      statsFacts: m.insights,
+      kind: settings.tab,
+      rangeDays: settings.range,
+      sortBy: settings.sortBy,
+      lang: m.lang,
+      tz: m.tz || currentTz(),
+    });
+
+    const provider = (settings && settings.aiProvider) || 'x-grok';
+    const res = await callAiProvider(prompt, { timeoutMs: 45000 });
+    if (ui.formulaBusyKey === sliceKey) ui.formulaBusyKey = '';
+
+    if (!res || !res.ok) {
+      if (force) {
+        ui.formulaError = (res && res.error) || V.L('AI 解读失败，请稍后重试', 'AI analysis failed — please retry');
+        ui.formulaErrorKey = sliceKey;
+      } else {
+        formulaFailUntil.set(sliceKey, Date.now() + 30 * 60000);
+      }
+      logEvent('warn', 'formula.err', { sliceKey, provider, force, error: (res && res.error) || 'unknown' });
+      renderSoon();
+      return;
+    }
+
+    const parsed = C.parseTopFormulaResponse(res.text);
+    if (!parsed || !parsed.bullets.length) {
+      if (force) {
+        ui.formulaError = V.L('未能解析出有效公式，请重试', 'Could not parse formula — please retry');
+        ui.formulaErrorKey = sliceKey;
+      } else {
+        formulaFailUntil.set(sliceKey, Date.now() + 30 * 60000);
+      }
+      logEvent('warn', 'formula.parse_empty', { sliceKey, provider, force });
+      renderSoon();
+      return;
+    }
+
+    formulaFailUntil.delete(sliceKey);
+    const savedAt = Date.now();
+    acct = await S.update(handle, (a) => {
+      S.saveTopFormula(a, sliceKey, {
+        v: C.TOP_FORMULA_VERSION || 2,
+        bullets: parsed.bullets,
+        topics: parsed.topics || [],
+        topSig: m.topFormulaSig,
+        updatedAt: savedAt,
+        provider,
+      });
+    });
+    logEvent('info', 'formula.ok', { sliceKey, provider, reason: decision.reason, force, count: parsed.bullets.length, topics: (parsed.topics || []).length });
+    renderSoon();
   }
 
   async function generateCopilotDraft(angleHint) {
@@ -839,85 +1900,141 @@
     const ideaClean = typeof C.normalizeIdea === 'function'
       ? C.normalizeIdea(cp.idea)
       : String(cp.idea || '').replace(/\r\n?/g, '\n').trim();
-    const prompt = C.buildDraftPrompt({
-      sourceTweet: cp.source,
-      dna,
-      templateId: cp.templateId,
-      lang,
-      angleHint: !!angleHint,
-      idea: ideaClean,
-      customPrompt: (settings && settings.copilotPersona) || '',
-    });
-    const prevReq = cp.reqId ? pendingGrokReqs.get(cp.reqId) : null;
-    if (prevReq) {
-      clearTimeout(prevReq.timeout);
-      pendingGrokReqs.delete(cp.reqId);
+    const topicClean = typeof C.normalizeTopic === 'function'
+      ? C.normalizeTopic(cp.topic)
+      : String(cp.topic || '').replace(/\s+/g, ' ').trim();
+    const isReplyMode = cp.mode === 'reply' || Boolean(cp.source && cp.source.isReply);
+    if (!isReplyMode && (cp.fromBreakdown || cp.freeWrite) && !topicClean) {
+      cp.error = V.L('请先填写你要写的创作选题', 'Please enter your topic first');
+      renderCopilotUi();
+      const scope = copilotShadow || shadow;
+      const tInp = scope && scope.querySelector('.cp-topic-inp');
+      if (tInp && typeof tInp.focus === 'function') tInp.focus();
+      return;
     }
-    const reqId = ++grokSeq;
+
+    const reqId = ++copilotReqSeq;
     cp.reqId = reqId;
-    cp.generatedTemplateId = cp.templateId;
-    cp.generatedIdea = ideaClean;
     cp.loading = true;
     cp.error = '';
     cp.needWarmup = false;
     cp.fillNote = '';
+    cp.fillNoteKind = '';
+    cp.publishing = false;
     cp.userEdited = false;
-    if (!angleHint) {
-      cp.text = '';
-      cp.drafts = [];
-      cp.angles = [];
-      cp.draftIdx = 0;
-      cp.reason = '';
-    }
-    renderSoon();
+    cp.text = '';
+    cp.drafts = [];
+    cp.angles = [];
+    cp.draftIdx = 0;
+    cp.reason = '';
+    renderCopilotUi();
 
-    if (settings && settings.aiProvider === 'openai-compatible') {
-      try {
-        const apiKey = await S.loadAiKey();
-        const res = await new Promise((resolve) => {
-          chrome.runtime.sendMessage({
-            type: 'xguru:byok-generate',
-            payload: { baseUrl: settings.aiBaseUrl, model: settings.aiModel, apiKey, prompt },
-          }, resolve);
+    let voicePayload = { mode: 'self' };
+    const activeVoice = String(cp.voiceHandle || '').replace(/^@+/, '').trim();
+    if (activeVoice && B) {
+      let bm = B.findBenchmark(acct, activeVoice);
+      if (!bm) {
+        if (!ui.copilot || ui.copilot.reqId !== reqId) return;
+        cp.loading = false;
+        cp.error = V.L('未找到该写作分身，请重新选择', 'Persona not found');
+        renderCopilotUi();
+        return;
+      }
+      if ((!Array.isArray(bm.posts) || !bm.posts.length || !B.isCacheFresh(bm, Date.now())) && !isRateLimited()) {
+        cp.voiceSyncing = true;
+        renderCopilotUi();
+        await fetchBenchmarkOne(bm.handle);
+        if (!ui.copilot || ui.copilot.reqId !== reqId) return;
+        cp.voiceSyncing = false;
+        bm = B.findBenchmark(acct, activeVoice);
+      }
+      const samplePack = bm
+        ? B.extractBenchmarkVoiceSamples(bm, { now: Date.now(), excludeTweetId: cp.source && cp.source.id })
+        : null;
+      if (!samplePack || !samplePack.samples.length) {
+        cp.loading = false;
+        cp.error = (bm && bm.lastError) || V.L(
+          `暂未拉取到 @${activeVoice} 的近期原创推文，请点重试或先切回「我的风格」`,
+          `Could not load recent posts for @${activeVoice}. Retry or switch to My Voice.`
+        );
+        renderCopilotUi();
+        return;
+      }
+      if (handle && acct) {
+        acct = await S.update(handle, (a) => {
+          B.markBenchmarkVoiceUsed(a, bm.handle, Date.now());
         });
-        if (!ui.copilot || ui.copilot.reqId !== reqId) return;
-        ui.copilot.loading = false;
-        if (!res || !res.ok) {
-          ui.copilot.error = (res && res.error) || V.L('自定义 API 请求失败', 'Custom API request failed');
-        } else {
-          const parsed = C.parseDraftResponse(res.text);
-          if (!parsed.drafts.length) {
-            ui.copilot.error = V.L('未能从返回中解析出可用草稿', 'No usable draft parsed');
-          } else {
-            if (parsed.reason) ui.copilot.reason = parsed.reason;
-            ui.copilot.drafts = parsed.drafts;
-            ui.copilot.angles = parsed.angles || [];
-            ui.copilot.draftIdx = 0;
-            ui.copilot.text = parsed.drafts[0];
-          }
-        }
-        renderSoon();
-      } catch (e) {
-        if (!ui.copilot || ui.copilot.reqId !== reqId) return;
-        ui.copilot.loading = false;
-        ui.copilot.error = (e && e.message) || V.L('API 调用失败', 'API error');
-        renderSoon();
       }
-      return;
+      voicePayload = Object.assign({ mode: 'benchmark' }, samplePack);
     }
 
-    const timeout = setTimeout(() => {
-      const pendingReq = pendingGrokReqs.get(reqId);
-      if (!pendingReq) return;
-      pendingGrokReqs.delete(reqId);
-      if (ui.copilot && ui.copilot.reqId === reqId) {
-        ui.copilot.loading = false;
-        if (!ui.copilot.text) ui.copilot.error = V.L('Grok 响应超时，请稍后重试', 'Grok timed out, please retry');
-        renderSoon();
+    if (!ui.copilot || ui.copilot.reqId !== reqId) return;
+    if (isReplyMode) {
+      if (cp.contextPromise) {
+        try { await cp.contextPromise; } catch (e) { /* 忽略 */ }
+      } else if (cp.source && cp.source.id && !cp.contextAttempted && (!Array.isArray(cp.source.threadContext) || !cp.source.threadContext.length)) {
+        cp.contextPromise = ensureReplyThreadContext(cp);
+        try { await cp.contextPromise; } catch (e) { /* 忽略 */ }
       }
-    }, 45000);
-    pendingGrokReqs.set(reqId, { timeout });
-    window.postMessage({ source: 'xguru:grok-req', id: reqId, prompt, temporaryChat: true }, location.origin);
+      if (!ui.copilot || ui.copilot.reqId !== reqId) return;
+    }
+    cp.generatedTemplateId = cp.templateId;
+    cp.generatedVoiceHandle = activeVoice;
+    cp.generatedIdea = ideaClean;
+    cp.generatedTopic = topicClean;
+
+    const prompt = C.buildDraftPrompt({
+      sourceTweet: cp.source,
+      dna,
+      voice: voicePayload,
+      freeWrite: Boolean(cp.freeWrite),
+      mode: isReplyMode ? 'reply' : 'post',
+      templateId: cp.templateId,
+      lang,
+      angleHint: !!angleHint,
+      idea: ideaClean,
+      topic: topicClean,
+      customPrompt: (settings && settings.copilotPersona) || '',
+    });
+
+    const res = await callAiProvider(prompt, {
+      timeoutMs: 45000,
+      onProgress: (partialText) => {
+        if (!ui.copilot || ui.copilot.reqId !== reqId || ui.copilot.userEdited || !C) return;
+        const parsed = C.parseDraftResponse(partialText);
+        if (parsed.reason) ui.copilot.reason = parsed.reason;
+        if (parsed.drafts.length) {
+          ui.copilot.drafts = parsed.drafts;
+          ui.copilot.angles = parsed.angles || [];
+          const keepIdx = Math.max(0, Math.min(parsed.drafts.length - 1, Number(ui.copilot.draftIdx) || 0));
+          ui.copilot.draftIdx = keepIdx;
+          ui.copilot.text = parsed.drafts[keepIdx] || parsed.drafts[0];
+        }
+      },
+    });
+
+    if (!ui.copilot || ui.copilot.reqId !== reqId || !C) return;
+    ui.copilot.loading = false;
+    if (!res || !res.ok) {
+      if (!ui.copilot.text) {
+        ui.copilot.error = (res && res.error) || V.L('生成失败，请稍后重试', 'Generation failed, please retry');
+        ui.copilot.needWarmup = Boolean(res && res.needWarmup);
+      }
+    } else {
+      const parsed = C.parseDraftResponse(res.text);
+      if (!parsed.drafts.length) {
+        ui.copilot.error = V.L('未能解析出可用草稿，请点「换个角度」再试一次', 'Could not parse draft, please retry');
+      } else {
+        if (parsed.reason) ui.copilot.reason = parsed.reason;
+        ui.copilot.drafts = parsed.drafts;
+        ui.copilot.angles = parsed.angles || [];
+        const keepIdx = Math.max(0, Math.min(parsed.drafts.length - 1, Number(ui.copilot.draftIdx) || 0));
+        ui.copilot.draftIdx = keepIdx;
+        if (!ui.copilot.userEdited) ui.copilot.text = parsed.drafts[keepIdx] || parsed.drafts[0];
+        cacheCurrentCopilotDraft();
+      }
+    }
+    renderCopilotUi();
   }
 
   window.addEventListener('message', (ev) => {
@@ -928,47 +2045,79 @@
     }
     if (ev.data.source === 'xguru:capture') ingest(ev.data);
     else if (ev.data.source === 'xguru:timeline-capture') ingestTimeline(ev.data);
-    else if (ev.data.source === 'xguru:radar-sync-done' && activeRadarSync && ev.data.id === activeRadarSync.id) {
+    else if (ev.data.source === 'xguru:tweet-ctx-capture') ingestTweetContextCapture(ev.data);
+    else if (ev.data.source === 'xguru:tweet-ctx-done') {
+      const req = pendingTweetCtxReqs.get(ev.data.id);
+      if (req) {
+        clearTimeout(req.timeout);
+        pendingTweetCtxReqs.delete(ev.data.id);
+        req.resolve(ev.data);
+      }
+    } else if (ev.data.source === 'xguru:reply-guard-fetch-done') {
+      const req = pendingRgFetchReqs.get(ev.data.id);
+      if (req) {
+        clearTimeout(req.timeout);
+        pendingRgFetchReqs.delete(ev.data.id);
+        req.resolve(ev.data);
+      }
+    } else if (ev.data.source === 'xguru:reply-guard-send-done') {
+      const req = pendingRgSendReqs.get(ev.data.id);
+      if (req) {
+        clearTimeout(req.timeout);
+        pendingRgSendReqs.delete(ev.data.id);
+        req.resolve(ev.data);
+      }
+    } else if (ev.data.source === 'xguru:radar-sync-done' && activeRadarSync && ev.data.id === activeRadarSync.id) {
       finishRadarSync(ev.data);
     } else if (ev.data.source === 'xguru:bm-fetch-done') {
       handleBmFetchDone(ev.data);
     } else if (ev.data.source === 'xguru:grok-progress') {
-      if (!ui.copilot || ui.copilot.reqId !== ev.data.id || ui.copilot.userEdited || !C) return;
-      const parsed = C.parseDraftResponse(ev.data.text);
-      if (parsed.reason) ui.copilot.reason = parsed.reason;
-      if (parsed.drafts.length) {
-        ui.copilot.drafts = parsed.drafts;
-        ui.copilot.angles = parsed.angles || [];
-        const keepIdx = Math.max(0, Math.min(parsed.drafts.length - 1, Number(ui.copilot.draftIdx) || 0));
-        ui.copilot.draftIdx = keepIdx;
-        ui.copilot.text = parsed.drafts[keepIdx] || parsed.drafts[0];
-        renderSoon();
+      const pReq = pendingGrokReqs.get(ev.data.id);
+      if (pReq && typeof pReq.onProgress === 'function') {
+        pReq.onProgress(ev.data.text);
       }
     } else if (ev.data.source === 'xguru:grok-done') {
       const pReq = pendingGrokReqs.get(ev.data.id);
       if (pReq) {
         clearTimeout(pReq.timeout);
         pendingGrokReqs.delete(ev.data.id);
+        pReq.resolve({
+          ok: Boolean(ev.data.ok),
+          text: ev.data.text,
+          error: ev.data.error || V.L('Grok 生成失败', 'Grok failed'),
+          needWarmup: Boolean(ev.data.needWarmup),
+        });
       }
-      if (!ui.copilot || ui.copilot.reqId !== ev.data.id || !C) return;
-      ui.copilot.loading = false;
-      if (!ev.data.ok) {
-        ui.copilot.error = ev.data.error || V.L('Grok 生成失败', 'Grok failed');
-        ui.copilot.needWarmup = !!ev.data.needWarmup;
-      } else {
-        const parsed = C.parseDraftResponse(ev.data.text);
-        if (!parsed.drafts.length) {
-          ui.copilot.error = V.L('未能解析出可用草稿，请点「换个角度」再试一次', 'Could not parse draft, please retry');
-        } else {
-          if (parsed.reason) ui.copilot.reason = parsed.reason;
-          ui.copilot.drafts = parsed.drafts;
-          ui.copilot.angles = parsed.angles || [];
-          const keepIdx = Math.max(0, Math.min(parsed.drafts.length - 1, Number(ui.copilot.draftIdx) || 0));
-          ui.copilot.draftIdx = keepIdx;
-          if (!ui.copilot.userEdited) ui.copilot.text = parsed.drafts[keepIdx] || parsed.drafts[0];
+      if (ev.data.ok) refreshGrokQuota(true);
+    } else if (ev.data.source === 'xguru:grok-quota-done') {
+      const qReq = pendingGrokQuotaReqs.get(ev.data.id);
+      if (qReq) {
+        clearTimeout(qReq.timeout);
+        pendingGrokQuotaReqs.delete(ev.data.id);
+        ui.grokQuotaBusy = false;
+        let saved = null;
+        if (ev.data.ok && ev.data.dataB64 && typeof P.parseGrokCreditsConfig === 'function' && handle && acct) {
+          const parsed = P.parseGrokCreditsConfig(ev.data.dataB64);
+          if (parsed && parsed.ok) {
+            const entry = {
+              usedPct: parsed.usedPct,
+              remainingPct: parsed.remainingPct,
+              periodStartMs: parsed.periodStartMs || null,
+              resetAtMs: parsed.resetAtMs || null,
+              tier: String(ev.data.tier || ''),
+              updatedAt: Date.now(),
+            };
+            saved = entry;
+            S.update(handle, (a) => { a.grokQuota = entry; }).then((updated) => {
+              acct = updated;
+              patchGrokQuotaBoxInDom();
+              if (ui.copilot && ui.copilot.open) renderCopilotUi();
+            }).catch(() => {});
+          }
         }
+        if (!saved) patchGrokQuotaBoxInDom();
+        qReq.resolve(saved);
       }
-      renderSoon();
     } else if (ev.data.source === 'xguru:route') handleRouteChange();
     else if (ev.data.source === 'xguru:gql-seen') {
       const { opName, host: gqlHost, method, path } = ev.data;
@@ -1161,6 +2310,7 @@
       ui.copilot.open = false;
       hideCopilotPortal();
     }
+    hideVelocityPopover(true);
     scheduleTimelineScan();
     if (!isPanelAllowed()) {
       hidePanelUi(true);
@@ -1480,7 +2630,7 @@
   }
 
   function syncScrollLock() {
-    const locked = !!ui.onboardModal || (!!ui.celebrateModal && !ui.showSettings) || !!ui.exposureModal;
+    const locked = !!ui.onboardModal || (!!ui.celebrateModal && !ui.showSettings) || !!ui.exposureModal || !!(ui.replyGuard && (ui.replyGuard.modalOpen || ui.replyGuard.settingsModalOpen));
     setScrollLock(locked);
   }
 
@@ -1573,6 +2723,44 @@
     }
   }
 
+  const AUTO_HIDE_SCROLL_SEL = [
+    '.content', '.ob-modal > .ob', '.celeb-modal > .celeb-body', '.exp-list', '.rg-list', '.rg-set-body',
+    '.bm-preset-grid', '.cp-voice-strip', '.cp-carousel', '.cp-text', '.cp-bd-cards',
+    '.celeb-textarea', '.bm-pack-inp', '.bm-style-inp', '.cp-idea-inp', '.set-textarea', '.cp-persona-inp', '.rg-draft-inp',
+  ].join(', ');
+  function bindAutoHideScrollbars(root, delayMs = 1100) {
+    if (!root || typeof root.addEventListener !== 'function') return;
+    const timers = new WeakMap();
+    const reveal = (el) => {
+      if (!el || !el.classList) return;
+      el.classList.add('xp-scrolling');
+      const prev = timers.get(el);
+      if (prev) clearTimeout(prev);
+      timers.set(el, setTimeout(() => {
+        timers.delete(el);
+        el.classList.remove('xp-scrolling');
+      }, delayMs));
+    };
+    root.addEventListener('scroll', (ev) => {
+      const el = ev && ev.target;
+      if (el && el.nodeType === 1) reveal(el);
+    }, true);
+    root.addEventListener('wheel', (ev) => {
+      let cur = ev && ev.target;
+      while (cur && cur.nodeType === 1) {
+        if (cur.matches && cur.matches(AUTO_HIDE_SCROLL_SEL)) {
+          const canY = cur.scrollHeight > cur.clientHeight + 1;
+          const canX = cur.scrollWidth > cur.clientWidth + 1;
+          if (canY || canX) {
+            reveal(cur);
+            return;
+          }
+        }
+        cur = cur.parentElement;
+      }
+    }, { passive: true });
+  }
+
   function ensureHost() {
     if (!host) {
       host = document.createElement('div');
@@ -1595,8 +2783,9 @@
         hideTip();
         scheduleSpotlight();
       }, true);
+      bindAutoHideScrollbars(shadow);
       shadow.addEventListener('wheel', (ev) => {
-        const sc = ev.target && ev.target.closest && ev.target.closest('.chart-scroll, .bm-preset-grid');
+        const sc = ev.target && ev.target.closest && ev.target.closest('.chart-scroll, .bm-preset-grid, .cp-voice-strip, .cp-tpl-voice-row');
         if (!sc || sc.scrollWidth <= sc.clientWidth) return;
         if (Math.abs(ev.deltaY) <= Math.abs(ev.deltaX)) return;
         const prev = sc.scrollLeft;
@@ -1612,13 +2801,61 @@
           ui.celebratePersonaDraft = ev.target.value;
           return;
         }
+        if (ev.target && ev.target.dataset && ev.target.dataset.tzSearch) {
+          filterTimezonePicker(shadow, ev.target.value);
+          return;
+        }
         handleCopilotInput(shadow, ev.target);
+      });
+      shadow.addEventListener('change', (ev) => {
+        const cb = ev.target;
+        if (!cb || !cb.dataset) return;
+        const key = cb.dataset.setBool;
+        if (key !== 'copilotAutoPeek' && key !== 'replyGuardAutoPeek') return;
+        cb.dataset.changed = '1';
+        const row = cb.closest('.set-toggle-row');
+        const hint = row && row.querySelector(key === 'replyGuardAutoPeek' ? '[data-rg-hint]' : '[data-peek-hint]');
+        if (hint) {
+          hint.classList.remove('muted');
+          hint.textContent = key === 'replyGuardAutoPeek'
+            ? (cb.checked
+              ? V.L('发现未回复新评论时批量起草并提醒审查', 'Scan unreplied comments & prepare batch drafts')
+              : V.L('已关闭自动巡检，仍可从顶栏随时手动开启审查', 'Auto-scan off — still available from the header button'))
+            : (cb.checked
+              ? V.L('发现高匹配热点时主动探头递稿', 'Pop up with drafts on matching hot posts')
+              : V.L('已关闭自动弹出，仍可从热点或推文旁打开', 'Auto-pop off — still available from Hot or tweets'));
+        }
       });
       shadow.addEventListener('keydown', (ev) => {
         const t = ev.target;
+        if (t && t.dataset && t.dataset.tzSearch) {
+          if (ev.key === 'Escape') {
+            ev.preventDefault();
+            closeTimezonePicker(shadow);
+            return;
+          }
+          if (ev.key === 'Enter') {
+            ev.preventDefault();
+            const firstOpt = shadow.querySelector('.tz-opt:not(.hidden)');
+            if (firstOpt) firstOpt.click();
+            return;
+          }
+        }
+        if (ev.key === 'Enter' && t && t.dataset && t.dataset.rgBlInp) {
+          ev.preventDefault();
+          const btn = shadow.querySelector('[data-act="rg-bl-add"]');
+          if (btn) btn.click();
+          return;
+        }
         if (ev.key === 'Enter' && t && t.dataset && t.dataset.bmInput) {
           ev.preventDefault();
           const btn = shadow.querySelector('[data-act="bm-add-submit"]');
+          if (btn) btn.click();
+          return;
+        }
+        if (ev.key === 'Enter' && t && t.classList && t.classList.contains('cp-quick-voice-inp')) {
+          ev.preventDefault();
+          const btn = shadow.querySelector('[data-act="copilot-quick-voice-submit"]');
           if (btn) btn.click();
           return;
         }
@@ -1672,6 +2909,7 @@
 
   function render() {
     syncFeedWriteButtons();
+    syncFeedVelocityBadges();
     if (!handle || !acct || !settings) {
       if (ui.copilot && ui.copilot.open) renderCopilotPortal();
       return;
@@ -1705,12 +2943,24 @@
     const keepTop = oldContent ? oldContent.scrollTop : 0;
     const pageY = window.scrollY;
     hideTip();
-    wrap.innerHTML = html;
+    const isModalWrapNow = Boolean(wrap.firstElementChild && wrap.firstElementChild.classList && wrap.firstElementChild.classList.contains('ob-backdrop'));
+    const isModalNext = /^\s*<div[^>]*\bclass="[^"]*\bob-backdrop\b/.test(html);
+    if (isModalWrapNow && isModalNext && typeof V.patchOverlayShell === 'function') {
+      V.patchOverlayShell(wrap, html, {
+        rootShadow: shadow,
+        scrollSelectors: ['.ob', '.celeb-body'],
+        preserveInputSelector: '[data-celeb-persona]',
+      });
+    } else {
+      wrap.__xpOverlayHtml = '';
+      wrap.innerHTML = html;
+    }
     if (isFloatingHost()) applyPos();
     const newContent = wrap.querySelector('.content');
     if (newContent && keepTop) newContent.scrollTop = keepTop;
     if (window.scrollY !== pageY) window.scrollTo(window.scrollX, pageY);
     if (ui.exposureModal) renderExposureModal(model);
+    if (ui.replyGuard && (ui.replyGuard.modalOpen || ui.replyGuard.settingsModalOpen)) renderRgModalPortal(model);
     renderCopilotPortal(model);
     scheduleSpotlight();
   }
@@ -1741,7 +2991,13 @@
       const fillBtn = bubble.querySelector('[data-act="copilot-fill"]');
       if (fillBtn) fillBtn.disabled = !String(ui.copilot.text || '').trim() || ui.copilot.loading;
       if (scrollCard && cards[targetIdx] && typeof cards[targetIdx].scrollIntoView === 'function') {
-        cards[targetIdx].scrollIntoView({ behavior: 'smooth', inline: 'start', block: 'nearest' });
+        const car = cards[targetIdx].parentElement;
+        const isStack = Boolean(car && car.classList && car.classList.contains('stack'));
+        if (!isStack) {
+          cards[targetIdx].scrollIntoView({ behavior: 'smooth', inline: 'start', block: 'nearest' });
+        } else if (car.scrollHeight > car.clientHeight) {
+          cards[targetIdx].scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+        }
       }
       if (scope === copilotShadow && V.renderCopilotParts && acct && settings) {
         const nextParts = V.renderCopilotParts(V.buildModel(acct, settings, Date.now()), ui);
@@ -1762,6 +3018,18 @@
       ui.copilot.userEdited = true;
       const fillBtn = rootShadow.querySelector('[data-act="copilot-fill"]');
       if (fillBtn) fillBtn.disabled = !t.value.trim() || ui.copilot.loading;
+    } else if (t.classList.contains('cp-topic-inp')) {
+      ui.copilot.topic = t.value;
+      const clrBtn = rootShadow.querySelector('.cp-topic-clr');
+      if (clrBtn) clrBtn.style.display = t.value.trim() ? '' : 'none';
+      if (ui.copilot.fromBreakdown || ui.copilot.freeWrite) {
+        const startBtn = rootShadow.querySelector('[data-act="copilot-start"]');
+        if (startBtn) startBtn.disabled = !t.value.trim();
+      }
+      if (ui.copilot.generatedTemplateId) {
+        if (isPanelAllowed() && handle && acct && settings) renderSoon();
+        else renderCopilotPortal();
+      }
     } else if (t.classList.contains('cp-idea-inp')) {
       ui.copilot.idea = t.value;
       const clrBtn = rootShadow.querySelector('.cp-idea-clr');
@@ -1775,6 +3043,23 @@
       const cnt = rootShadow.querySelector('.cp-p-cnt');
       const maxLen = C && C.MAX_PERSONA_LEN ? C.MAX_PERSONA_LEN : 2000;
       if (cnt) cnt.textContent = `${t.value.length}/${maxLen}`;
+    } else if (t.classList.contains('cp-quick-voice-inp')) {
+      ui.copilot.quickVoiceDraft = t.value;
+      ui.copilot.quickVoiceError = '';
+    } else if (t.classList.contains('bm-style-inp')) {
+      ui.bmStyleDraft = t.value;
+      const cnt = rootShadow.querySelector('.bm-sc-cnt');
+      const maxLen = B && B.MAX_STYLE_CARD_LEN ? B.MAX_STYLE_CARD_LEN : 800;
+      if (cnt) cnt.textContent = `${t.value.length}/${maxLen}`;
+    } else if (t.classList.contains('bm-pack-inp')) {
+      ui.bmPackInput = t.value;
+      ui.bmPackNotice = '';
+      const prevWrap = rootShadow.querySelector('.bm-pack-prev-wrap');
+      if (prevWrap && V && typeof V.renderPackImportPreview === 'function') {
+        if (settings) V.setLang(V.resolveLang(settings.lang));
+        const bms = (acct && acct.benchmarks && Array.isArray(acct.benchmarks.list)) ? acct.benchmarks.list : [];
+        prevWrap.innerHTML = V.renderPackImportPreview(bms, ui);
+      }
     }
   }
 
@@ -1785,6 +3070,7 @@
   let copilotLastIdea = '';
   let copilotLastPersona = '';
   let copilotLastMain = '';
+  let copilotLastCastCard = '';
   let copilotPosRaf = 0;
   let stopCopilotWaves = null;
   let copilotWavesEl = null;
@@ -1807,7 +3093,7 @@
       stopLoadingEffect();
       return;
     }
-    const dark = isDark();
+    const dark = true;
     if (el === copilotWavesEl && dark === copilotWavesDark) return;
     stopLoadingEffect();
     const fn = window.XP.share && typeof window.XP.share.startLoadingWaves === 'function'
@@ -1817,6 +3103,67 @@
     copilotWavesEl = el;
     copilotWavesDark = dark;
     stopCopilotWaves = fn(el, dark);
+  }
+
+  function syncCopilotMascot() {
+    const bubble = copilotWrap && copilotPortal && copilotPortal.style.display !== 'none'
+      ? copilotWrap.querySelector('.cp-bubble')
+      : null;
+    const mascot = bubble && bubble.querySelector('.cp-mascot');
+    if (!bubble || !mascot) return;
+    const card = bubble.querySelector('.cp-cast-card');
+    const hasVoice = Boolean(card && card.dataset.hasVoice === '1' && card.firstElementChild);
+    const bRect = bubble.getBoundingClientRect();
+    const bubbleW = bubble.offsetWidth || bRect.width;
+    const bubbleH = bubble.offsetHeight || bRect.height;
+    const scaleX = (bubbleW > 0 && bRect.width > 0) ? (bRect.width / bubbleW) : 1;
+    const scaleY = (bubbleH > 0 && bRect.height > 0) ? (bRect.height / bubbleH) : 1;
+    if (card && hasVoice && bubbleW > 0) {
+      const activeChip = bubble.querySelector('.cp-v-chip.on:not([data-v=""])') || bubble.querySelector('.cp-v-chip.on');
+      if (activeChip) {
+        const cRect = activeChip.getBoundingClientRect();
+        if (cRect.width > 0) {
+          const cCenterX = ((cRect.left - bRect.left) + cRect.width / 2) / scaleX;
+          const cCenterY = ((cRect.top - bRect.top) + cRect.height / 2) / scaleY;
+          card.style.setProperty('--cp-card-home-x', `${Math.round(cCenterX - 28)}px`);
+          card.style.setProperty('--cp-card-home-y', `${Math.round(cCenterY - 35)}px`);
+        }
+      }
+    }
+    const loading = bubble.querySelector('.cp-loading');
+    if (loading) {
+      const lRect = loading.getBoundingClientRect();
+      if (bubbleW > 0 && lRect.width > 0) {
+        // MASCOT_CLOUD_SVG viewBox="0 0 88 80" (66x60) 的云朵主体中心在 x=48（66*48/88=36px），而非 33px
+        const homeX = bubbleW - 40 - 66 + 36;
+        const homeY = -44 + 30;
+        const centerX = ((lRect.left - bRect.left) + lRect.width / 2) / scaleX;
+        const loadTop = (lRect.top - bRect.top) / scaleY;
+        const loadH = lRect.height / scaleY;
+        const copyEl = loading.querySelector('.ld-copy');
+        const copyRect = copyEl ? copyEl.getBoundingClientRect() : null;
+        const copyTop = (copyRect && copyRect.height > 0) ? ((copyRect.top - bRect.top) / scaleY) : 0;
+        const stageY = copyTop > 0
+          ? (copyTop - (hasVoice ? 35 : 30))
+          : (loadTop + Math.min(86, Math.max(66, loadH * 0.44)));
+        const targetX = hasVoice ? (centerX + 26) : centerX;
+        mascot.style.setProperty('--cp-cast-x', `${Math.round(targetX - homeX)}px`);
+        mascot.style.setProperty('--cp-cast-y', `${Math.round(stageY - homeY)}px`);
+        if (card && hasVoice) {
+          card.style.setProperty('--cp-card-cast-x', `${Math.round(centerX - 38 - 28)}px`);
+          card.style.setProperty('--cp-card-cast-y', `${Math.round(stageY - 37)}px`);
+          if (!card.classList.contains('casting')) void card.offsetWidth;
+        }
+      }
+      bubble.classList.add('is-casting');
+      bubble.classList.toggle('has-voice-cast', hasVoice);
+      mascot.classList.add('casting');
+      if (card) card.classList.toggle('casting', hasVoice);
+    } else {
+      bubble.classList.remove('is-casting', 'has-voice-cast');
+      mascot.classList.remove('casting');
+      if (card) card.classList.remove('casting');
+    }
   }
 
   function ensureCopilotPortal() {
@@ -1849,11 +3196,27 @@
     copilotShadow.addEventListener('keydown', (ev) => {
       stopHotkeys(ev);
       const t = ev.target;
-      if (t && t.classList && t.classList.contains('cp-idea-inp') && (ev.metaKey || ev.ctrlKey) && ev.key === 'Enter') {
+      if (t && t.classList && t.classList.contains('cp-topic-inp') && !ev.isComposing && ev.key === 'Enter') {
+        ev.preventDefault();
+        if (t.value.trim()) generateCopilotDraft(false);
+      } else if (t && t.classList && t.classList.contains('cp-idea-inp') && (ev.metaKey || ev.ctrlKey) && ev.key === 'Enter') {
         ev.preventDefault();
         generateCopilotDraft(false);
+      } else if (t && t.classList && t.classList.contains('cp-quick-voice-inp') && ev.key === 'Enter') {
+        ev.preventDefault();
+        const btn = copilotShadow.querySelector('[data-act="copilot-quick-voice-submit"]');
+        if (btn) btn.click();
       }
     });
+    copilotShadow.addEventListener('wheel', (ev) => {
+      const sc = ev.target && ev.target.closest && ev.target.closest('.cp-voice-strip, .cp-tpl-voice-row');
+      if (!sc || sc.scrollWidth <= sc.clientWidth) return;
+      if (Math.abs(ev.deltaY) <= Math.abs(ev.deltaX)) return;
+      const prev = sc.scrollLeft;
+      sc.scrollLeft += ev.deltaY;
+      if (sc.scrollLeft !== prev) ev.preventDefault();
+    }, { passive: false });
+    bindAutoHideScrollbars(copilotShadow);
     copilotShadow.addEventListener('keypress', stopHotkeys);
     copilotShadow.addEventListener('keyup', stopHotkeys);
     copilotShadow.addEventListener('focusin', (ev) => {
@@ -1878,11 +3241,15 @@
   function hideCopilotPortal() {
     stopLoadingEffect();
     if (copilotPortal) copilotPortal.style.display = 'none';
-    if (copilotWrap) copilotWrap.innerHTML = '';
+    if (copilotWrap) {
+      if (V && typeof V.resetOverlayShell === 'function') V.resetOverlayShell(copilotWrap);
+      else copilotWrap.innerHTML = '';
+    }
     copilotLastHead = '';
     copilotLastIdea = '';
     copilotLastPersona = '';
     copilotLastMain = '';
+    copilotLastCastCard = '';
   }
 
   function positionCopilotPortal() {
@@ -1924,7 +3291,7 @@
 
   function renderCopilotPortal(model) {
     const isTimeline = Boolean(ui.copilot && ui.copilot.source && ui.copilot.source.sourceType === 'timeline');
-    const show = Boolean(
+    const showCopilot = Boolean(
       ui.copilot &&
       ui.copilot.open &&
       !ui.showSettings &&
@@ -1932,7 +3299,19 @@
       !ui.celebrateModal &&
       ((isPanelAllowed() && !ui.collapsed) || isTimeline)
     );
-    if (!show) {
+    const showRgPeek = Boolean(
+      !showCopilot &&
+      ui.replyGuard &&
+      ui.replyGuard.peekOpen &&
+      !ui.replyGuard.modalOpen &&
+      !ui.showSettings &&
+      !ui.showPro &&
+      !ui.onboardModal &&
+      !ui.celebrateModal &&
+      isPanelAllowed() &&
+      !ui.collapsed
+    );
+    if (!showCopilot && !showRgPeek) {
       hideCopilotPortal();
       return;
     }
@@ -1940,21 +3319,49 @@
     if (!cw) return;
     cw.className = 'wrap cp-portal-wrap' + (isDark() ? ' dark' : '');
     const m = model || V.buildModel(acct || S.emptyAccount(handle || 'me'), settings || S.DEFAULT_SETTINGS, Date.now());
+    if (showRgPeek) {
+      const html = V.renderReplyGuardPeek ? V.renderReplyGuardPeek(m, ui) : '';
+      if (!html) {
+        hideCopilotPortal();
+        return;
+      }
+      copilotLastHead = '';
+      copilotLastIdea = '';
+      copilotLastPersona = '';
+      copilotLastMain = '';
+      copilotLastCastCard = '';
+      const patchMode = typeof V.patchOverlayShell === 'function'
+        ? V.patchOverlayShell(cw, html, { rootShadow: copilotShadow, preserveClasses: ['positioned'] })
+        : ((cw.innerHTML = html), 'mounted');
+      copilotPortal.style.display = '';
+      const b = cw.querySelector('.cp-bubble');
+      if (patchMode === 'mounted' || (b && !b.classList.contains('positioned'))) {
+        positionCopilotPortal();
+        requestAnimationFrame(() => {
+          const cur = cw.querySelector('.cp-bubble');
+          if (cur) cur.classList.add('positioned');
+        });
+      }
+      return;
+    }
     const parts = V.renderCopilotParts ? V.renderCopilotParts(m, ui) : null;
     if (!parts) {
       hideCopilotPortal();
       return;
     }
-    const existingBubble = cw.querySelector('.cp-bubble');
+    const existingBubble = cw.querySelector('.cp-bubble:not(.rg-peek)');
     if (!existingBubble) {
+      cw.__xpOverlayHtml = '';
       cw.innerHTML = V.renderCopilotBubble(m, ui);
       copilotLastHead = parts.headHtml;
       copilotLastIdea = parts.ideaHtml;
       copilotLastPersona = parts.personaHtml;
       copilotLastMain = parts.mainHtml;
+      copilotLastCastCard = parts.castCardHtml || '';
       copilotPortal.style.display = '';
       positionCopilotPortal();
       syncCopilotWaves();
+      syncCopilotMascot();
       requestAnimationFrame(() => {
         const b = cw.querySelector('.cp-bubble');
         if (b) b.classList.add('positioned');
@@ -1966,11 +3373,27 @@
     const ideaSlot = existingBubble.querySelector('.cp-slot-idea');
     const personaSlot = existingBubble.querySelector('.cp-slot-persona');
     const mainSlot = existingBubble.querySelector('.cp-slot-main');
-    if (headSlot && parts.headHtml !== copilotLastHead) {
+    if (headSlot && parts.headHtml !== copilotLastHead && !(activeEl && activeEl.classList && activeEl.classList.contains('cp-quick-voice-inp'))) {
+      const prevStrip = headSlot.querySelector('.cp-voice-strip');
+      const keepVoiceLeft = prevStrip ? prevStrip.scrollLeft : 0;
+      const prevTplStrip = headSlot.querySelector('.cp-tpl-voice-row');
+      const keepTplLeft = prevTplStrip ? prevTplStrip.scrollLeft : 0;
       copilotLastHead = parts.headHtml;
       headSlot.innerHTML = parts.headHtml;
+      if (keepVoiceLeft > 0) {
+        const nextStrip = headSlot.querySelector('.cp-voice-strip');
+        if (nextStrip) nextStrip.scrollLeft = keepVoiceLeft;
+      }
+      if (keepTplLeft > 0) {
+        const nextTplStrip = headSlot.querySelector('.cp-tpl-voice-row');
+        if (nextTplStrip) nextTplStrip.scrollLeft = keepTplLeft;
+      }
     }
-    if (ideaSlot && parts.ideaHtml !== copilotLastIdea && !(activeEl && activeEl.classList && activeEl.classList.contains('cp-idea-inp'))) {
+    const activeIdeaInput = Boolean(
+      activeEl && activeEl.classList &&
+      (activeEl.classList.contains('cp-idea-inp') || activeEl.classList.contains('cp-topic-inp'))
+    );
+    if (ideaSlot && parts.ideaHtml !== copilotLastIdea && !activeIdeaInput) {
       copilotLastIdea = parts.ideaHtml;
       ideaSlot.innerHTML = parts.ideaHtml;
     }
@@ -1981,16 +3404,30 @@
     if (mainSlot && parts.mainHtml !== copilotLastMain && !(activeEl && activeEl.classList && activeEl.classList.contains('cp-text'))) {
       const prevCar = mainSlot.querySelector('.cp-carousel');
       const keepLeft = prevCar ? prevCar.scrollLeft : 0;
+      const keepTop = prevCar ? prevCar.scrollTop : 0;
       copilotLastMain = parts.mainHtml;
       mainSlot.innerHTML = parts.mainHtml;
-      if (keepLeft > 0) {
+      if (keepLeft > 0 || keepTop > 0) {
         const nextCar = mainSlot.querySelector('.cp-carousel');
-        if (nextCar) nextCar.scrollLeft = keepLeft;
+        if (nextCar) {
+          if (keepLeft > 0) nextCar.scrollLeft = keepLeft;
+          if (keepTop > 0) nextCar.scrollTop = keepTop;
+        }
+      }
+    }
+    const cardSlot = existingBubble.querySelector('.cp-cast-card');
+    if (cardSlot) {
+      const nextCardHtml = parts.castCardHtml || '';
+      cardSlot.dataset.hasVoice = parts.hasVoiceCard ? '1' : '';
+      if (nextCardHtml !== copilotLastCastCard) {
+        copilotLastCastCard = nextCardHtml;
+        cardSlot.innerHTML = nextCardHtml;
       }
     }
     copilotPortal.style.display = '';
     positionCopilotPortal();
     syncCopilotWaves();
+    syncCopilotMascot();
   }
 
   /* 曝光明细全屏遮罩弹窗（独立挂在页面根节点，避免被右侧栏容器裁切） */
@@ -2052,6 +3489,7 @@
     modalShadow.addEventListener('focusin', onTipOver);
     modalShadow.addEventListener('focusout', onTipOut);
     modalShadow.addEventListener('scroll', hideTip, true);
+    bindAutoHideScrollbars(modalShadow);
     modalShadow.appendChild(modalWrap);
     document.documentElement.appendChild(modalPortal);
     return modalWrap;
@@ -2064,15 +3502,24 @@
     const viewKey = `${ui.exposureModal.scope}:${ui.exposureModal.kind}:${ui.exposureModal.mode || ''}:${ui.exposureModal.page || 1}`;
     const sameView = viewKey === lastModalViewKey;
     lastModalViewKey = viewKey;
-    const existingModal = w.querySelector('.exp-modal');
-    if (!existingModal) {
-      w.innerHTML = V.renderExposureModal(m, ui.exposureModal, ui);
+    const modalHtml = V.renderExposureModal(m, ui.exposureModal, ui);
+    if (typeof V.patchOverlayShell === 'function') {
+      V.patchOverlayShell(w, modalHtml, {
+        rootShadow: modalShadow,
+        scrollSelectors: ['.exp-list'],
+        preserveScroll: sameView,
+      });
     } else {
-      const oldList = existingModal.querySelector('.exp-list');
-      const keepTop = sameView && oldList ? oldList.scrollTop : 0;
-      existingModal.innerHTML = V.renderExposureModalInner(m, ui.exposureModal, ui);
-      const newList = existingModal.querySelector('.exp-list');
-      if (newList && keepTop) newList.scrollTop = keepTop;
+      const existingModal = w.querySelector('.exp-modal');
+      if (!existingModal) {
+        w.innerHTML = modalHtml;
+      } else {
+        const oldList = existingModal.querySelector('.exp-list');
+        const keepTop = sameView && oldList ? oldList.scrollTop : 0;
+        existingModal.innerHTML = V.renderExposureModalInner(m, ui.exposureModal, ui);
+        const newList = existingModal.querySelector('.exp-list');
+        if (newList && keepTop) newList.scrollTop = keepTop;
+      }
     }
     modalPortal.style.display = '';
   }
@@ -2098,9 +3545,513 @@
     ui.exposureModal = null;
     lastModalViewKey = '';
     if (modalPortal) modalPortal.style.display = 'none';
-    if (modalWrap) modalWrap.innerHTML = '';
+    if (modalWrap) {
+      if (V && typeof V.resetOverlayShell === 'function') V.resetOverlayShell(modalWrap);
+      else modalWrap.innerHTML = '';
+    }
     syncScrollLock();
     scheduleSpotlight();
+  }
+
+  /* ---------- 评论区巡检批量审查弹窗（独立顶层 Portal） ---------- */
+  let rgPortal = null;
+  let rgShadow = null;
+  let rgWrap = null;
+
+  const rgWaveStops = new Map();
+  function stopRgWaves() {
+    for (const stop of rgWaveStops.values()) {
+      try { stop(); } catch (e) { /* 忽略 */ }
+    }
+    rgWaveStops.clear();
+  }
+  function syncRgWaves() {
+    if (!rgWrap || !rgPortal || rgPortal.style.display === 'none') {
+      stopRgWaves();
+      return;
+    }
+    const live = new Set(rgWrap.querySelectorAll('[data-rg-wave]'));
+    for (const [el, stop] of rgWaveStops.entries()) {
+      if (!live.has(el) || !el.isConnected) {
+        try { stop(); } catch (e) { /* 忽略 */ }
+        rgWaveStops.delete(el);
+      }
+    }
+    const fn = window.XP.share && typeof window.XP.share.startLoadingWaves === 'function'
+      ? window.XP.share.startLoadingWaves
+      : null;
+    if (!fn) return;
+    for (const el of live) {
+      if (!rgWaveStops.has(el)) rgWaveStops.set(el, fn(el, true));
+    }
+  }
+
+  function ensureRgModal() {
+    if (rgWrap) return rgWrap;
+    rgPortal = document.createElement('div');
+    rgPortal.id = 'xguru-rg-modal';
+    rgPortal.style.cssText = 'all:initial;position:fixed;inset:0;z-index:2147483350;display:none;';
+    rgShadow = rgPortal.attachShadow({ mode: 'open' });
+    const styleEl = document.createElement('style');
+    styleEl.textContent = (window.XP && window.XP.styles) || (shadow && shadow.querySelector('style') && shadow.querySelector('style').textContent) || '';
+    rgShadow.appendChild(styleEl);
+    rgWrap = document.createElement('div');
+    rgWrap.className = 'wrap';
+    rgShadow.addEventListener('click', (ev) => {
+      const b = ev.target.closest && ev.target.closest('[data-act]');
+      if (!b || !ui.replyGuard || (!ui.replyGuard.modalOpen && !ui.replyGuard.settingsModalOpen)) {
+        if (ui.replyGuard && ui.replyGuard.muteMenuOpen && !(ev.target && ev.target.closest && ev.target.closest('.cp-mute-wrap'))) {
+          ui.replyGuard.muteMenuOpen = false;
+          renderRgModalPortal();
+        }
+        return;
+      }
+      if ((b.dataset.act === 'rg-close' || b.dataset.act === 'rg-settings-close') && ev.target.closest('[data-stop]') && !b.classList.contains('exp-close') && !b.closest('.rg-foot')) {
+        return;
+      }
+      onClick(ev);
+    });
+    const stopRgHotkeys = (ev) => {
+      const t = ev.target;
+      if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA') && ev.key !== 'Escape') {
+        ev.stopPropagation();
+      }
+    };
+    rgShadow.addEventListener('keydown', (ev) => {
+      stopRgHotkeys(ev);
+      const t = ev.target;
+      if (ev.key === 'Enter' && !ev.isComposing && t && t.dataset && t.dataset.rgBlInp) {
+        ev.preventDefault();
+        const btn = rgShadow.querySelector('[data-act="rg-bl-add"]');
+        if (btn) btn.click();
+      } else if (ev.key === 'Enter' && !ev.isComposing && t && t.classList && t.classList.contains('cp-quick-voice-inp')) {
+        ev.preventDefault();
+        const btn = rgShadow.querySelector('[data-act="rg-quick-voice-submit"]');
+        if (btn) btn.click();
+      }
+    });
+    rgShadow.addEventListener('keypress', stopRgHotkeys);
+    rgShadow.addEventListener('keyup', stopRgHotkeys);
+    rgShadow.addEventListener('input', (ev) => {
+      const ta = ev.target;
+      if (!ta || !ui.replyGuard) return;
+      if (ta.classList && ta.classList.contains('cp-quick-voice-inp')) {
+        ui.replyGuard.quickVoiceDraft = ta.value;
+        ui.replyGuard.quickVoiceError = '';
+        return;
+      }
+      if (!ta.dataset || !ta.dataset.rgDraft) return;
+      const id = String(ta.dataset.rgDraft);
+      const hit = (ui.replyGuard.items || []).find((x) => String(x.id) === id);
+      if (hit) hit.replyText = ta.value;
+    });
+    rgShadow.addEventListener('wheel', (ev) => {
+      const sc = ev.target && ev.target.closest && ev.target.closest('.cp-voice-strip');
+      if (!sc || sc.scrollWidth <= sc.clientWidth) return;
+      if (Math.abs(ev.deltaY) <= Math.abs(ev.deltaX)) return;
+      const prev = sc.scrollLeft;
+      sc.scrollLeft += ev.deltaY;
+      if (sc.scrollLeft !== prev) ev.preventDefault();
+    }, { passive: false });
+    bindAutoHideScrollbars(rgShadow);
+    rgShadow.appendChild(rgWrap);
+    document.documentElement.appendChild(rgPortal);
+    return rgWrap;
+  }
+
+  function renderRgModalPortal(model) {
+    if (!ui.replyGuard || (!ui.replyGuard.modalOpen && !ui.replyGuard.settingsModalOpen) || !acct || !settings) return;
+    const w = ensureRgModal();
+    w.className = 'wrap' + (isDark() ? ' dark' : '');
+    const m = model || V.buildModel(acct, settings, Date.now());
+    if (ui.replyGuard.settingsModalOpen) {
+      const html = V.renderReplyGuardSettingsModal ? V.renderReplyGuardSettingsModal(m, ui) : '';
+      if (typeof V.patchOverlayShell === 'function') {
+        V.patchOverlayShell(w, html, {
+          rootShadow: rgShadow,
+          scrollSelectors: ['.rg-set-body', '.cp-voice-strip'],
+          preserveInputSelector: '[data-rg-bl-inp]',
+        });
+      } else {
+        w.innerHTML = html;
+      }
+    } else {
+      const activeEl = rgShadow && rgShadow.activeElement;
+      const activeDraftId = activeEl && activeEl.dataset ? activeEl.dataset.rgDraft : '';
+      if (!activeDraftId) {
+        const html = V.renderReplyGuardModal ? V.renderReplyGuardModal(m, ui) : '';
+        if (typeof V.patchOverlayShell === 'function') {
+          V.patchOverlayShell(w, html, {
+            rootShadow: rgShadow,
+            scrollSelectors: ['.rg-list'],
+          });
+        } else {
+          w.innerHTML = html;
+        }
+      }
+    }
+    rgPortal.style.display = '';
+    syncRgWaves();
+  }
+
+  function openReplyGuardSettingsModal() {
+    if (!acct || !settings || !ui.replyGuard) return;
+    hideTip();
+    hideSpotlight();
+    stopRgWaves();
+    ui.replyGuard.modalOpen = false;
+    ui.replyGuard.settingsModalOpen = true;
+    ui.replyGuard.muteMenuOpen = false;
+    syncScrollLock();
+    renderRgModalPortal();
+  }
+
+  function closeReplyGuardSettingsModal() {
+    if (!ui.replyGuard || !ui.replyGuard.settingsModalOpen) return;
+    ui.replyGuard.settingsModalOpen = false;
+    if (!ui.replyGuard.modalOpen) {
+      stopRgWaves();
+      if (rgPortal) rgPortal.style.display = 'none';
+      if (rgWrap) {
+        if (V && typeof V.resetOverlayShell === 'function') V.resetOverlayShell(rgWrap);
+        else rgWrap.innerHTML = '';
+      }
+    }
+    syncScrollLock();
+    renderSoon();
+  }
+
+  function openReplyGuardModal() {
+    if (!acct || !settings) return;
+    hideTip();
+    hideSpotlight();
+    ui.replyGuard.peekOpen = false;
+    ui.replyGuard.settingsModalOpen = false;
+    ui.replyGuard.modalOpen = true;
+    ui.replyGuard.muteMenuOpen = false;
+    syncScrollLock();
+    renderRgModalPortal();
+    renderCopilotPortal();
+  }
+
+  function closeReplyGuardModal() {
+    if (!ui.replyGuard || !ui.replyGuard.modalOpen) return;
+    ui.replyGuard.modalOpen = false;
+    ui.replyGuard.muteMenuOpen = false;
+    ui.replyGuard.stopRequested = true;
+    stopRgWaves();
+    if (rgPortal) rgPortal.style.display = 'none';
+    if (rgWrap) {
+      if (V && typeof V.resetOverlayShell === 'function') V.resetOverlayShell(rgWrap);
+      else rgWrap.innerHTML = '';
+    }
+    syncScrollLock();
+    renderSoon();
+  }
+
+  async function resolveVoicePayloadForHandle(voiceHandle, opts) {
+    const clean = String(voiceHandle || '').replace(/^@+/, '').trim();
+    if (!clean || !B || !acct) return null;
+    let bm = B.findBenchmark(acct, clean);
+    if (!bm) return null;
+    if ((!Array.isArray(bm.posts) || !bm.posts.length || !B.isCacheFresh(bm, Date.now())) && !isRateLimited()) {
+      await fetchBenchmarkOne(bm.handle);
+      bm = B.findBenchmark(acct, clean);
+    }
+    const samplePack = bm
+      ? B.extractBenchmarkVoiceSamples(bm, { now: Date.now(), excludeTweetId: opts && opts.excludeTweetId })
+      : null;
+    if (!samplePack || !samplePack.samples.length) return null;
+    if (handle && acct) {
+      acct = await S.update(handle, (a) => {
+        B.markBenchmarkVoiceUsed(a, bm.handle, Date.now());
+      });
+    }
+    return Object.assign({ mode: 'benchmark' }, samplePack);
+  }
+
+  async function runReplyGuardScan(opts) {
+    if (!handle || !acct || !settings || !RG || !C) return;
+    const o = opts || {};
+    const trigger = o.trigger === 'auto' ? 'auto' : 'manual';
+    if (ui.replyGuard.loading || ui.replyGuard.sending) return;
+    const seq = ++rgScanSeq;
+    const now = Date.now();
+    const winHours = (settings && Number(settings.replyGuardWindowHours)) || 24;
+    const maxBatch = (settings && Number(settings.replyGuardBatchLimit)) || 5;
+
+    ui.replyGuard.hasScanned = true;
+    ui.replyGuard.loading = true;
+    ui.replyGuard.phase = 'scanning';
+    ui.replyGuard.error = '';
+    ui.replyGuard.notice = '';
+    ui.replyGuard.noticeKind = '';
+    ui.replyGuard.finished = false;
+    ui.replyGuard.windowHours = winHours;
+    if (ui.replyGuard.modalOpen) renderRgModalPortal();
+
+    try {
+      const fetchRes = await requestReplyGuardFetch();
+      if (seq !== rgScanSeq) return;
+      if (fetchRes && (fetchRes.rateRemaining != null || fetchRes.status === 429)) {
+        acct = await S.update(handle, (a) => S.updateRateLimit(a, fetchRes.rateRemaining, fetchRes.rateReset, fetchRes.status, Date.now()));
+      }
+      if (fetchRes && fetchRes.ok && fetchRes.body) {
+        try {
+          const json = JSON.parse(fetchRes.body);
+          indexTweetGraphFromJson(json);
+        } catch (e) { /* 忽略畸形响应，退回已缓存节点 */ }
+      }
+
+      const pool = [...tweetMetaCache.values()];
+      const collected = RG.collectUnrepliedCandidates({
+        acct,
+        tweets: pool,
+        myHandle: handle,
+        myPosts: acct.posts,
+        now,
+        windowHours: winHours,
+        maxBatch,
+      });
+
+      ui.replyGuard.filteredBlacklistCount = collected.filteredBlacklistCount;
+      ui.replyGuard.totalUnreplied = collected.totalUnreplied;
+
+      const verified = [];
+      for (const c of collected.candidates) {
+        if (seq !== rgScanSeq) return;
+        let cand = Object.assign({}, c);
+        if (cand.parentId || cand.id) {
+          const ctxRes = await requestTweetContextFromTap(cand.id, cand.parentId);
+          if (ctxRes && ctxRes.ok && ctxRes.body) {
+            try {
+              const ctxJson = JSON.parse(ctxRes.body);
+              const graph = indexTweetGraphFromJson(ctxJson);
+              if (graph && RG.hasOwnReplyInGraph(graph, cand.id, handle)) {
+                acct = await S.update(handle, (a) => { RG.markReplied(a, cand.id); });
+                continue;
+              }
+              if (graph && graph.byId && cand.parentId && !cand.parentText) {
+                const pNode = graph.byId.get(String(cand.parentId));
+                if (pNode && (pNode.translatedText || pNode.text)) {
+                  cand.parentText = String(pNode.translatedText || pNode.text).trim();
+                }
+              }
+            } catch (e) { /* 保留原候选 */ }
+          }
+        }
+        verified.push(cand);
+      }
+
+      if (seq !== rgScanSeq) return;
+      acct = await S.update(handle, (a) => {
+        RG.ensureReplyGuardState(a).lastScanAt = Date.now();
+      });
+
+      if (!verified.length) {
+        ui.replyGuard.items = [];
+        ui.replyGuard.pendingCount = 0;
+        ui.replyGuard.loading = false;
+        ui.replyGuard.phase = '';
+        if (ui.replyGuard.modalOpen) renderRgModalPortal();
+        renderSoon();
+        return;
+      }
+
+      ui.replyGuard.phase = 'drafting';
+      if (ui.replyGuard.modalOpen) renderRgModalPortal();
+
+      const lang = V.resolveLang(settings.lang);
+      let voicePayload = null;
+      if (settings.replyGuardVoiceHandle) {
+        ui.replyGuard.voiceSyncing = true;
+        voicePayload = await resolveVoicePayloadForHandle(settings.replyGuardVoiceHandle);
+        ui.replyGuard.voiceSyncing = false;
+        if (seq !== rgScanSeq) return;
+      }
+      const prompt = RG.buildBatchReplyPrompt({
+        candidates: verified,
+        dna: C.extractDna(acct.posts || [], Date.now()),
+        voice: voicePayload,
+        persona: settings.copilotPersona || '',
+        myHandle: handle,
+        lang,
+      });
+      const aiRes = await callAiProvider(prompt, { timeoutMs: 55000 });
+      if (seq !== rgScanSeq) return;
+
+      if (!aiRes || !aiRes.ok || !aiRes.text) {
+        ui.replyGuard.loading = false;
+        ui.replyGuard.phase = '';
+        ui.replyGuard.error = (aiRes && aiRes.error) || V.L('AI 批量起草失败，请稍后重试', 'AI batch drafting failed, please retry');
+        if (ui.replyGuard.modalOpen) renderRgModalPortal();
+        return;
+      }
+
+      const items = RG.parseBatchReplyResponse(aiRes.text, verified);
+      ui.replyGuard.items = items;
+      ui.replyGuard.pendingCount = items.filter((x) => x.decision === 'reply').length;
+      ui.replyGuard.loading = false;
+      ui.replyGuard.phase = '';
+
+      if (trigger === 'auto') {
+        const busyUi = ui.copilot.open || ui.replyGuard.modalOpen || ui.showSettings || ui.showPro || ui.onboardModal || ui.celebrateModal || ui.exposureModal;
+        const tz = currentTz();
+        if (!busyUi && RG.shouldAutoPeekReplies({ acct, candidates: items, settings, now: Date.now(), tz })) {
+          acct = await S.update(handle, (a) => { RG.markPeekShown(a, Date.now(), tz); });
+          ui.replyGuard.peekOpen = true;
+        }
+      }
+      if (ui.replyGuard.modalOpen) renderRgModalPortal();
+      renderSoon();
+    } catch (e) {
+      if (seq !== rgScanSeq) return;
+      ui.replyGuard.loading = false;
+      ui.replyGuard.phase = '';
+      ui.replyGuard.error = (e && e.message) || V.L('巡检失败，请重试', 'Scan failed, please retry');
+      if (ui.replyGuard.modalOpen) renderRgModalPortal();
+    }
+  }
+
+  function scheduleReplyGuardAutoCheck(delayMs = 1500) {
+    if (rgAutoTimer) clearTimeout(rgAutoTimer);
+    rgAutoTimer = setTimeout(() => {
+      rgAutoTimer = null;
+      checkReplyGuardAutoScan();
+    }, delayMs);
+  }
+
+  function checkReplyGuardAutoScan() {
+    if (!handle || !acct || !settings || !RG) return;
+    if (!HOME_PATH.test(location.pathname) && !NOTIFICATIONS_PATH.test(location.pathname)) return;
+    if (document.visibilityState !== 'visible' || isRateLimited()) return;
+    if (settings.replyGuardAutoPeek === false) return;
+    if (ui.collapsed || ui.showSettings || ui.showPro || ui.onboardModal || ui.celebrateModal || ui.exposureModal) return;
+    if ((ui.copilot && ui.copilot.open) || ui.replyGuard.modalOpen || ui.replyGuard.peekOpen) return;
+    const now = Date.now();
+    if (now - rgLastAutoCheckAt < 15 * 60000) return;
+    if (!RG.shouldAutoPeekReplies({ acct, candidates: [1], settings, now, tz: currentTz() })) return;
+    rgLastAutoCheckAt = now;
+    runReplyGuardScan({ trigger: 'auto' });
+  }
+
+  async function regenerateOneReplyGuardCard(tweetId) {
+    if (!ui.replyGuard || !C || !acct || !settings) return;
+    const target = (ui.replyGuard.items || []).find((x) => String(x.id) === String(tweetId));
+    if (!target || target.regenBusy || target.sendStatus === 'sent') return;
+    target.regenBusy = true;
+    renderRgModalPortal();
+    const lang = V.resolveLang(settings.lang);
+    const voicePayload = settings.replyGuardVoiceHandle
+      ? (await resolveVoicePayloadForHandle(settings.replyGuardVoiceHandle, { excludeTweetId: target.id })) || { mode: 'self' }
+      : { mode: 'self' };
+    const prompt = C.buildDraftPrompt({
+      source: Object.assign({}, target, {
+        isReply: true,
+        threadContext: target.parentText ? [{ authorHandle: handle, text: target.parentText }] : [],
+      }),
+      templateId: (settings && settings.copilotReplyTemplate) || 'witty',
+      mode: 'reply',
+      dna: C.extractDna(acct.posts || [], Date.now()),
+      voice: voicePayload,
+      persona: settings.copilotPersona || '',
+      lang,
+    });
+    const res = await callAiProvider(prompt, { timeoutMs: 45000 });
+    target.regenBusy = false;
+    if (res && res.ok && res.text) {
+      const parsed = C.parseDraftResponse(res.text);
+      const nextText = (parsed && parsed.drafts && parsed.drafts[0]) || String(res.text).trim();
+      if (nextText) target.replyText = nextText;
+    } else {
+      ui.replyGuard.noticeKind = 'err';
+      ui.replyGuard.notice = (res && res.error) || V.L('单条重写失败，请重试', 'Rewrite failed, please retry');
+    }
+    renderRgModalPortal();
+  }
+
+  async function executeBatchReplySend() {
+    if (!handle || !acct || !RG || !ui.replyGuard || ui.replyGuard.sending) return;
+    const items = Array.isArray(ui.replyGuard.items) ? ui.replyGuard.items : [];
+    if (!items.length) return;
+
+    const now = Date.now();
+    const toBlock = items.filter((it) => it.decision === 'blacklist' && it.authorHandle);
+    const toSkip = items.filter((it) => it.decision === 'skip' && it.id);
+    if (toBlock.length || toSkip.length) {
+      acct = await S.update(handle, (a) => {
+        for (const it of toBlock) RG.addToBlacklist(a, { handle: it.authorHandle, name: it.authorName, reason: it.blacklistReason || 'skip' }, now);
+        for (const it of toSkip) RG.markSkipped(a, it.id);
+      });
+    }
+
+    const queue = items.filter((it) => it.decision === 'reply' && it.sendStatus !== 'sent' && String(it.replyText || '').trim());
+    if (!queue.length) {
+      ui.replyGuard.finished = true;
+      ui.replyGuard.pendingCount = 0;
+      ui.replyGuard.noticeKind = '';
+      ui.replyGuard.notice = V.L(
+        `已保存筛选（跳过 ${toSkip.length} · 拉黑 ${toBlock.length}）`,
+        `Saved decisions (${toSkip.length} skipped · ${toBlock.length} blocked)`
+      );
+      renderRgModalPortal();
+      renderSoon();
+      return;
+    }
+
+    ui.replyGuard.sending = true;
+    ui.replyGuard.stopRequested = false;
+    ui.replyGuard.notice = '';
+    ui.replyGuard.noticeKind = '';
+    renderRgModalPortal();
+
+    let sentOk = 0;
+    let failedCnt = 0;
+    for (let i = 0; i < queue.length; i++) {
+      if (ui.replyGuard.stopRequested || !ui.replyGuard.modalOpen) break;
+      const item = queue[i];
+      item.sendStatus = 'sending';
+      item.sendError = '';
+      renderRgModalPortal();
+
+      const res = await requestReplyGuardSend(item.id, String(item.replyText || '').trim());
+      if (res && res.ok) {
+        item.sendStatus = 'sent';
+        sentOk++;
+        acct = await S.update(handle, (a) => { RG.markReplied(a, item.id); });
+      } else {
+        item.sendStatus = 'error';
+        item.sendError = (res && res.error) || V.L('发送失败', 'Failed');
+        failedCnt++;
+        if (res && res.rateLimited) {
+          acct = await S.update(handle, (a) => S.updateRateLimit(a, '0', null, 429, Date.now()));
+          ui.replyGuard.noticeKind = 'err';
+          ui.replyGuard.notice = V.L('触发 X 发帖限流，已安全暂停后续发送', 'Rate limited by X — batch send paused safely');
+          break;
+        }
+      }
+      renderRgModalPortal();
+
+      if (i < queue.length - 1 && !ui.replyGuard.stopRequested && ui.replyGuard.modalOpen) {
+        const waitMs = 2500 + Math.floor(Math.random() * 2000);
+        await new Promise((r) => setTimeout(r, waitMs));
+      }
+    }
+
+    ui.replyGuard.sending = false;
+    const stopped = ui.replyGuard.stopRequested;
+    ui.replyGuard.stopRequested = false;
+    ui.replyGuard.pendingCount = items.filter((it) => it.decision === 'reply' && it.sendStatus !== 'sent').length;
+    if (!ui.replyGuard.notice) {
+      ui.replyGuard.finished = failedCnt === 0 && !stopped;
+      ui.replyGuard.noticeKind = failedCnt > 0 ? 'err' : '';
+      ui.replyGuard.notice = V.L(
+        `本轮完成：成功回复 ${sentOk} 条${failedCnt ? `，失败 ${failedCnt} 条` : ''}${toBlock.length ? `，拉黑 ${toBlock.length} 人` : ''}`,
+        `Done: ${sentOk} sent${failedCnt ? `, ${failedCnt} failed` : ''}${toBlock.length ? `, ${toBlock.length} blocked` : ''}`
+      );
+    }
+    renderRgModalPortal();
+    renderSoon();
   }
 
   /* 悬停卡片独立挂在页面根节点，避开 X 侧栏的裁切和层叠上下文。 */
@@ -2427,6 +4378,65 @@
     }, 4000);
   }
 
+  async function copyTextToClipboard(text) {
+    const str = String(text || '');
+    if (!str) return false;
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        await navigator.clipboard.writeText(str);
+        return true;
+      }
+    } catch (e) { /* 回退 execCommand */ }
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = str;
+      ta.setAttribute('readonly', '');
+      ta.style.cssText = 'position:fixed;top:-9999px;left:-9999px;opacity:0;';
+      (document.body || document.documentElement).appendChild(ta);
+      ta.select();
+      const ok = document.execCommand('copy');
+      ta.remove();
+      return !!ok;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function closeTimezonePicker(rootEl) {
+    if (!rootEl) return;
+    rootEl.querySelectorAll('.tz-picker.open').forEach((pk) => {
+      pk.classList.remove('open');
+      const pop = pk.querySelector('[data-tz-pop]');
+      if (pop) pop.classList.add('hidden');
+      const trig = pk.querySelector('[data-act="tz-toggle"]');
+      if (trig) trig.setAttribute('aria-expanded', 'false');
+    });
+  }
+
+  function filterTimezonePicker(rootEl, rawQuery) {
+    if (!rootEl) return;
+    const list = rootEl.querySelector('[data-tz-list]');
+    if (!list) return;
+    const matchFn = TZ && typeof TZ.fuzzyMatchTimezone === 'function'
+      ? TZ.fuzzyMatchTimezone
+      : (hay, q) => !q || String(hay || '').toLowerCase().includes(String(q || '').trim().toLowerCase());
+    const now = Date.now();
+    let shown = 0;
+    list.querySelectorAll('.tz-opt').forEach((opt) => {
+      const tzId = opt.dataset.tzId || opt.dataset.v || '';
+      const meta = TZ && typeof TZ.getOptionMeta === 'function' && tzId
+        ? TZ.getOptionMeta(tzId, 'zh', now)
+        : null;
+      const baseText = meta ? meta.searchText : (opt.textContent || '');
+      const hay = opt.dataset.tzIsAuto === '1' ? `${baseText} default auto 默认 跟随浏览器` : baseText;
+      const ok = matchFn(hay, rawQuery);
+      opt.classList.toggle('hidden', !ok);
+      if (ok) shown++;
+    });
+    const emptyEl = list.querySelector('[data-tz-empty]');
+    if (emptyEl) emptyEl.classList.toggle('hidden', shown > 0);
+  }
+
   async function onClick(ev) {
     // 同一次按压越过拖动阈值后，松手产生的点击不再执行面板操作。
     if (draggedSincePress && ev.detail > 0) {
@@ -2434,20 +4444,76 @@
       ev.stopPropagation();
       return;
     }
+    if (shadow && !ev.target.closest('.tz-picker')) {
+      closeTimezonePicker(shadow);
+    }
     const b = ev.target.closest('[data-act]');
-    if (!b) return;
+    if (!b) {
+      if (ui.copilot && ui.copilot.muteMenuOpen && !ev.target.closest('.cp-mute-wrap')) {
+        ui.copilot.muteMenuOpen = false;
+        if (isPanelAllowed() && handle && acct && settings) render();
+        else renderCopilotPortal();
+      }
+      if (ui.replyGuard && ui.replyGuard.muteMenuOpen && !ev.target.closest('.cp-mute-wrap')) {
+        ui.replyGuard.muteMenuOpen = false;
+        if (ui.replyGuard.modalOpen) renderRgModalPortal();
+        else renderCopilotPortal();
+      }
+      return;
+    }
     const act = b.dataset.act;
     const v = b.dataset.v;
+    if (ui.copilot && ui.copilot.muteMenuOpen && act !== 'copilot-mute-toggle' && !b.closest('.cp-mute-wrap')) {
+      ui.copilot.muteMenuOpen = false;
+    }
+    if (ui.replyGuard && ui.replyGuard.muteMenuOpen && act !== 'rg-mute-toggle' && !b.closest('.cp-mute-wrap')) {
+      ui.replyGuard.muteMenuOpen = false;
+    }
     if (act === 'collapse' || act === 'expand') {
       ui.collapsed = act === 'collapse';
       await positionSave;
       settings = await S.saveSettings({ collapsed: ui.collapsed });
+      if (!ui.collapsed) scheduleTopFormulaCheck(600);
+    } else if (act === 'refresh-formula') {
+      formulaFailUntil.clear();
+      maybeRefreshTopFormula({ force: true });
+      return;
+    } else if (act === 'formula-topic-draft') {
+      if (!handle || !acct || !settings || !C) return;
+      const m = V.buildModel(acct, settings, Date.now());
+      const idx = Number(b.dataset.idx);
+      const ai = m.aiFormula;
+      const fromModel = ai && Array.isArray(ai.topics) && Number.isInteger(idx) ? ai.topics[idx] : '';
+      const txtEl = b.querySelector('.ins-topic-txt');
+      const topicText = String(fromModel || (txtEl && txtEl.textContent) || '').trim();
+      if (!topicText) return;
+      const bullets = ai && Array.isArray(ai.bullets) ? ai.bullets : [];
+      const ideaHeader = V.L('按近期爆款公式来写：', 'Follow my recent viral formula:');
+      const ideaSeed = bullets.length ? `${ideaHeader}\n${bullets.map((x) => `- ${x}`).join('\n')}` : '';
+      openCopilotForSource(
+        { sourceType: 'formula-topic', authorHandle: '', text: '' },
+        settings && settings.copilotTemplate,
+        { freeWrite: true, voiceHandle: '', topic: topicText, idea: ideaSeed }
+      );
+      return;
     } else if (act === 'sync-now') {
       if (ui.showSettings) ui.showSettings = false;
+      if (ui.showPro) ui.showPro = false;
       triggerSync('manual');
       return;
+    } else if (act === 'pro-panel') {
+      ui.showPro = !ui.showPro;
+      if (ui.showPro) ui.showSettings = false;
+      ui.proNote = '';
+      ui.proErr = false;
+    } else if (act === 'pro-back') {
+      ui.showPro = false;
+      ui.proNote = '';
+      ui.proErr = false;
     } else if (act === 'settings') {
       ui.showSettings = !ui.showSettings;
+      if (ui.showSettings) ui.showPro = false;
+      ui.settingsTab = 'general';
       if (!ui.showSettings) ui.exportNote = '';
       else if (S.loadAiKey) {
         S.loadAiKey().then((k) => {
@@ -2455,6 +4521,75 @@
           renderSoon();
         }).catch(() => {});
       }
+    } else if (act === 'settings-tab') {
+      ui.settingsTab = v === 'spirit' ? 'spirit' : 'general';
+      if (shadow) {
+        shadow.querySelectorAll('[data-act="settings-tab"]').forEach((el) => {
+          const on = el.dataset.v === ui.settingsTab;
+          el.classList.toggle('on', on);
+          el.setAttribute('aria-selected', on ? 'true' : 'false');
+        });
+        shadow.querySelectorAll('[data-set-pane]').forEach((pane) => {
+          pane.classList.toggle('hidden', pane.dataset.setPane !== ui.settingsTab);
+        });
+        closeTimezonePicker(shadow);
+      }
+      if (ui.settingsTab === 'spirit' && settings && settings.aiProvider !== 'openai-compatible' && settings.aiProvider !== 'xguru-pro') {
+        refreshGrokQuota(false);
+      }
+      return;
+    } else if (act === 'tz-toggle') {
+      const pk = b.closest('.tz-picker');
+      if (!pk) return;
+      const pop = pk.querySelector('[data-tz-pop]');
+      const willOpen = !pk.classList.contains('open');
+      closeTimezonePicker(shadow);
+      if (willOpen && pop) {
+        pk.classList.add('open');
+        pop.classList.remove('hidden');
+        b.setAttribute('aria-expanded', 'true');
+        const inp = pk.querySelector('[data-tz-search]');
+        if (inp) {
+          inp.value = '';
+          filterTimezonePicker(shadow, '');
+          setTimeout(() => { try { inp.focus(); } catch (e) {} }, 0);
+        }
+        const activeOpt = pk.querySelector('.tz-opt.on');
+        if (activeOpt && typeof activeOpt.scrollIntoView === 'function') {
+          activeOpt.scrollIntoView({ block: 'nearest' });
+        }
+      }
+      return;
+    } else if (act === 'tz-pick') {
+      const pk = b.closest('.tz-picker');
+      if (!pk) return;
+      pk.dataset.val = v || 'auto';
+      pk.querySelectorAll('.tz-opt').forEach((el) => {
+        const on = el === b;
+        el.classList.toggle('on', on);
+        el.setAttribute('aria-selected', on ? 'true' : 'false');
+      });
+      const flagWrap = pk.querySelector('[data-tz-trig-flag]');
+      const cityEl = pk.querySelector('[data-tz-trig-city]');
+      const subEl = pk.querySelector('[data-tz-trig-sub]');
+      const offEl = pk.querySelector('[data-tz-trig-off]');
+      const flagCode = b.dataset.tzFlag || 'UTC';
+      if (flagWrap && V && V.FLAG_SVGS) {
+        flagWrap.innerHTML = `<span class="tz-flag-wrap" aria-hidden="true">${V.FLAG_SVGS[flagCode] || V.FLAG_SVGS.UTC}</span>`;
+      }
+      if (cityEl) cityEl.textContent = b.dataset.tzCity || '';
+      if (subEl) {
+        if (b.dataset.tzIsAuto === '1') {
+          subEl.innerHTML = `<span class="tz-tag">${V.esc(V.L('默认', 'Auto'))}</span>`;
+        } else if (b.dataset.tzReg) {
+          subEl.innerHTML = `<span class="tz-reg">${V.esc(b.dataset.tzReg)}</span>`;
+        } else {
+          subEl.innerHTML = '';
+        }
+      }
+      if (offEl) offEl.textContent = b.dataset.tzOff || '';
+      closeTimezonePicker(shadow);
+      return;
     } else if (act === 'open-exposure') {
       openExposureModal(v);
       return;
@@ -2463,6 +4598,7 @@
       return;
     } else if (act === 'settings-back') {
       ui.showSettings = false;
+      ui.settingsTab = 'general';
       ui.exportNote = '';
     } else if (act === 'export-log') {
       await exportDiagnosticLog();
@@ -2506,11 +4642,12 @@
         });
       }
       return;
-    } else if (act === 'celebrate-save-spirit' || act === 'celebrate-open-api') {
+    } else if (act === 'celebrate-save-spirit' || act === 'celebrate-open-api' || act === 'celebrate-open-pro') {
       const ta = shadow.querySelector('[data-celeb-persona]');
       const raw = ta ? ta.value : (ui.celebratePersonaDraft !== undefined ? ui.celebratePersonaDraft : (settings && settings.copilotPersona) || '');
       const cleaned = C ? C.normalizePersona(raw) : String(raw || '').trim().slice(0, 2000);
       settings = await S.saveSettings({ copilotPersona: cleaned });
+      scheduleAutoCloudSync();
       ui.celebrateModal = false;
       ui.celebrateStep = 'welcome';
       ui.celebratePersonaDraft = undefined;
@@ -2520,15 +4657,25 @@
           a.onboardHomeHintPending = true;
         });
       }
-      logEvent('info', 'onboard.spirit_saved', { hasPersona: !!cleaned, openApi: act === 'celebrate-open-api' });
+      logEvent('info', 'onboard.spirit_saved', { hasPersona: !!cleaned, openApi: act === 'celebrate-open-api', openPro: act === 'celebrate-open-pro' });
       if (act === 'celebrate-open-api') {
         ui.showSettings = true;
+        ui.settingsTab = 'spirit';
         ui.collapsed = false;
         syncMount();
         setTimeout(() => {
           const el = shadow && shadow.querySelector('[data-set-choice="aiProvider"]');
           if (el && el.scrollIntoView) el.scrollIntoView({ block: 'center', behavior: 'smooth' });
         }, 60);
+        return;
+      }
+      if (act === 'celebrate-open-pro') {
+        ui.showPro = true;
+        ui.showSettings = false;
+        ui.proNote = '';
+        ui.proErr = false;
+        ui.collapsed = false;
+        syncMount();
         return;
       }
       if (!HOME_PATH.test(location.pathname)) {
@@ -2561,13 +4708,115 @@
         if (grp.dataset.setChoice === 'aiProvider') {
           const box = shadow.querySelector('[data-api-box]');
           if (box) box.classList.toggle('hidden', v !== 'openai-compatible');
+          const proBox = shadow.querySelector('[data-pro-ai-box]');
+          if (proBox) proBox.classList.toggle('hidden', v !== 'xguru-pro');
+          const grokBox = shadow.querySelector('[data-grok-quota-box]');
+          if (grokBox) grokBox.classList.toggle('hidden', v === 'openai-compatible' || v === 'xguru-pro');
+          if (v === 'x-grok') refreshGrokQuota(false);
         }
       }
+      return;
+    } else if (act === 'refresh-grok-quota') {
+      refreshGrokQuota(true);
+      return;
+    } else if (act === 'copilot-open-ai-settings') {
+      if (ui.copilot) ui.copilot.open = false;
+      ui.showPro = false;
+      ui.showSettings = true;
+      ui.settingsTab = 'spirit';
+      if (S.loadAiKey) {
+        S.loadAiKey().then((k) => {
+          ui.aiKeyMasked = k ? '••••••••' : '';
+          renderSoon();
+        }).catch(() => {});
+      }
+      renderCopilotPortal();
+      render();
+      refreshGrokQuota(false);
+      return;
+    } else if (act === 'pro-connect') {
+      const inp = shadow && shadow.querySelector('[data-pro-token-inp]');
+      const token = String(inp ? inp.value : '').trim();
+      if (!/^xgp_[a-f0-9]{32}$/i.test(token)) {
+        ui.proErr = true;
+        ui.proNote = V.L('请输入有效的 xgp_ 开头 Pro Token', 'Enter a valid Pro Token starting with xgp_');
+        render();
+        return;
+      }
+      ui.proBusy = true;
+      ui.proErr = false;
+      ui.proNote = '';
+      render();
+      chrome.runtime.sendMessage({ type: 'xguru:pro-status', token }, async (res) => {
+        ui.proBusy = false;
+        if (!res || !res.ok || !res.data || !res.data.active) {
+          ui.proErr = true;
+          ui.proNote = (res && res.error) || V.L('订阅未激活或 Token 无效', 'Subscription inactive or invalid token');
+          render();
+          return;
+        }
+        if (S.saveProToken) await S.saveProToken(token);
+        settings = await S.saveSettings({
+          proActive: true,
+          proEmail: res.data.email || '',
+          proPlan: res.data.plan || 'pro',
+          proPeriodEnd: res.data.currentPeriodEnd || '',
+          proSyncedAt: res.data.syncUpdatedAt || '',
+        });
+        ui.officialPacks = null;
+        ui.officialPacksMode = '';
+        ui.proErr = false;
+        ui.proNote = V.L('已激活 XGuru Pro，可直接云端备份或启用托管 AI', 'XGuru Pro activated!');
+        formulaFailUntil.clear();
+        render();
+        scheduleTopFormulaCheck(600);
+        if (res.data.syncUpdatedAt) {
+          runProCloudPull({ silent: false, prefixNote: V.L('已激活 XGuru Pro，并已自动恢复云端数据', 'XGuru Pro active — restored cloud backup') });
+        } else {
+          const localBms = (acct && acct.benchmarks && Array.isArray(acct.benchmarks.list)) ? acct.benchmarks.list.length : 0;
+          if (localBms > 0 || (settings && settings.copilotPersona)) {
+            scheduleAutoCloudSync(800);
+          }
+        }
+      });
+      return;
+    } else if (act === 'pro-disconnect') {
+      if (S.saveProToken) await S.saveProToken('');
+      ui.officialPacks = null;
+      ui.officialPacksMode = '';
+      const fallbackProvider = settings && settings.aiProvider === 'xguru-pro' ? 'x-grok' : (settings && settings.aiProvider);
+      settings = await S.saveSettings({
+        proActive: false,
+        proEmail: '',
+        proPlan: '',
+        proPeriodEnd: '',
+        aiProvider: fallbackProvider || 'x-grok',
+      });
+      ui.proErr = false;
+      ui.proNote = V.L('已断开 Pro 连接，本机数据与免费功能不受影响', 'Disconnected Pro (local data preserved)');
+      render();
+      return;
+    } else if (act === 'pro-sync-push') {
+      await runProCloudPush({ silent: false });
+      return;
+    } else if (act === 'pro-sync-pull') {
+      await runProCloudPull({ silent: false });
+      return;
+    } else if (act === 'pro-open-packs') {
+      ui.showPro = false;
+      ui.bmDetailHandle = null;
+      ui.bmAddOpen = false;
+      ui.bmPackMode = 'official';
+      ui.bmPackNotice = '';
+      settings = await S.saveSettings({ panelTab: 'benchmarks' });
+      render();
+      loadOfficialPacksCatalog({ force: false });
       return;
     } else if (act === 'panel-tab') {
       settings = await S.saveSettings({ panelTab: v });
       if (v === 'radar') checkRadarAutoSync();
       else if (v === 'benchmarks') checkBenchmarkAutoSync();
+      else if (v === 'me') scheduleTopFormulaCheck(600);
     } else if (act === 'radar-filter') {
       settings = await S.saveSettings({ radarFilter: v });
     } else if (act === 'radar-sync') {
@@ -2597,7 +4846,10 @@
       ui.bmAddError = '';
       ui.bmAddOpen = false;
       render();
-      if (created) fetchBenchmarkOne(created.handle);
+      if (created) {
+        fetchBenchmarkOne(created.handle);
+        scheduleAutoCloudSync();
+      }
       return;
     } else if (act === 'bm-add-preset' || act === 'bm-quick-add' || act === 'bm-cand-add') {
       if (!B || !v) return;
@@ -2619,8 +4871,10 @@
       acct = await S.update(handle, (a) => {
         B.addBenchmark(a, meta, now);
       });
+      scheduleAutoCloudSync();
       render();
       fetchBenchmarkOne(meta.handle || v);
+      scheduleAutoCloudSync();
       return;
     } else if (act === 'bm-add-track') {
       if (!B || !v) return;
@@ -2630,6 +4884,7 @@
       render();
       const stale = B.pickNextStaleBenchmarks(acct, now, { staleMs: 60000, maxCount: 4 });
       if (stale.length) syncBenchmarkBatch(stale);
+      scheduleAutoCloudSync();
       return;
     } else if (act === 'bm-toggle-cand') {
       ui.bmCandOpen = !ui.bmCandOpen;
@@ -2637,12 +4892,199 @@
       if (B && v) acct = await S.update(handle, (a) => { B.dismissCandidate(a, v); });
     } else if (act === 'bm-open') {
       ui.bmDetailHandle = v;
+      ui.bmStyleEditing = false;
+      ui.bmStyleDraft = '';
+      ui.bmStyleError = '';
+      ui.bmPackMode = null;
       render();
       const bm = B && acct ? B.findBenchmark(acct, v) : null;
       if (bm && !B.isCacheFresh(bm, Date.now())) fetchBenchmarkOne(bm.handle);
       return;
     } else if (act === 'bm-back') {
       ui.bmDetailHandle = null;
+      ui.bmStyleEditing = false;
+      ui.bmStyleDraft = '';
+      ui.bmStyleError = '';
+    } else if (act === 'bm-write-as') {
+      const bm = B && acct && v ? B.findBenchmark(acct, v) : null;
+      if (!bm) return;
+      openCopilotForSource(
+        { sourceType: 'bm-free', authorHandle: bm.handle, authorName: bm.name || bm.handle, text: '' },
+        'voice_native',
+        { voiceHandle: bm.handle, freeWrite: true }
+      );
+      return;
+    } else if (act === 'bm-style-extract') {
+      if (v) extractStyleCardForBenchmark(v);
+      return;
+    } else if (act === 'bm-style-edit') {
+      const bm = B && acct && v ? B.findBenchmark(acct, v) : null;
+      ui.bmStyleEditing = true;
+      ui.bmStyleDraft = (bm && bm.styleCard && bm.styleCard.text) || '';
+      ui.bmStyleError = '';
+    } else if (act === 'bm-style-cancel') {
+      ui.bmStyleEditing = false;
+      ui.bmStyleDraft = '';
+      ui.bmStyleError = '';
+    } else if (act === 'bm-style-clear') {
+      if (B && handle && acct && v) {
+        acct = await S.update(handle, (a) => {
+          B.saveBenchmarkStyleCard(a, v, '', { now: Date.now(), isEdited: true });
+        });
+        scheduleAutoCloudSync();
+      }
+      ui.bmStyleEditing = false;
+      ui.bmStyleDraft = '';
+      ui.bmStyleError = '';
+    } else if (act === 'bm-style-save') {
+      const inp = shadow && shadow.querySelector('.bm-style-inp');
+      const rawVal = inp ? inp.value : ui.bmStyleDraft;
+      if (B && handle && acct && v) {
+        acct = await S.update(handle, (a) => {
+          B.saveBenchmarkStyleCard(a, v, rawVal, { now: Date.now(), isEdited: true });
+        });
+        scheduleAutoCloudSync();
+      }
+      ui.bmStyleEditing = false;
+      ui.bmStyleDraft = '';
+      ui.bmStyleError = '';
+    } else if (act === 'bm-pack-export-open') {
+      const next = ui.bmPackMode === 'export' ? null : 'export';
+      ui.bmPackMode = next;
+      ui.bmPackNotice = '';
+      if (next === 'export') {
+        const list = (acct && acct.benchmarks && Array.isArray(acct.benchmarks.list)) ? acct.benchmarks.list : [];
+        ui.bmPackSelected = list.map((item) => String(item && item.handle || '').toLowerCase()).filter(Boolean);
+      }
+    } else if (act === 'bm-pack-import-open') {
+      const next = ui.bmPackMode === 'import' ? null : 'import';
+      ui.bmPackMode = next;
+      ui.bmPackNotice = '';
+      ui.bmPackInput = '';
+      ui.bmPackUpdateCards = false;
+    } else if (act === 'bm-pack-official-open') {
+      const next = ui.bmPackMode === 'official' ? null : 'official';
+      ui.bmPackMode = next;
+      ui.bmPackNotice = '';
+      render();
+      if (next === 'official') loadOfficialPacksCatalog({ force: false });
+      return;
+    } else if (act === 'bm-pack-official-refresh') {
+      ui.bmPackNotice = '';
+      loadOfficialPacksCatalog({ force: true });
+      return;
+    } else if (act === 'bm-pack-official-install') {
+      if (!B || !handle || !acct) return;
+      const packs = Array.isArray(ui.officialPacks) ? ui.officialPacks : [];
+      const pack = packs.find((p) => p && p.id === v);
+      if (!settings || !settings.proActive || !pack || !Array.isArray(pack.creators) || !pack.creators.length) {
+        ui.showPro = true;
+        render();
+        return;
+      }
+      const now = Date.now();
+      const lang = V.resolveLang(settings && settings.lang);
+      const packTitle = lang === 'en' ? (pack.titleEn || pack.titleZh || pack.id) : (pack.titleZh || pack.titleEn || pack.id);
+      let res = { addedHandles: [], updatedHandles: [], skippedHandles: [] };
+      acct = await S.update(handle, (a) => {
+        res = B.importBenchmarkPack(a, { title: packTitle, creators: pack.creators }, {
+          updateExistingStyleCard: true,
+          now,
+        });
+      });
+      const addedCount = res.addedHandles.length;
+      const cardCount = pack.creators.filter((c) => c && c.styleCard).length;
+      ui.bmPackNotice = addedCount > 0
+        ? V.L(
+          `已导入「${packTitle}」：新增 ${addedCount} 位，已同步 ${cardCount} 张风格卡`,
+          `Installed "${packTitle}": +${addedCount} creators, ${cardCount} style cards synced`
+        )
+        : V.L(
+          `已刷新「${packTitle}」：全部 ${res.updatedHandles.length || cardCount} 位风格卡已同步最新`,
+          `Updated "${packTitle}": ${res.updatedHandles.length || cardCount} style cards refreshed`
+        );
+      ui.bmAddOpen = false;
+      render();
+      scheduleAutoCloudSync();
+      if (res.addedHandles.length && !isRateLimited()) {
+        const targets = res.addedHandles
+          .slice(0, 8)
+          .map((h) => B.findBenchmark(acct, h))
+          .filter(Boolean);
+        if (targets.length) syncBenchmarkBatch(targets);
+      }
+      return;
+    } else if (act === 'bm-pack-close') {
+      ui.bmPackMode = null;
+      ui.bmPackNotice = '';
+    } else if (act === 'bm-pack-toggle-item') {
+      const low = String(v || '').toLowerCase();
+      if (!low) return;
+      const list = (acct && acct.benchmarks && Array.isArray(acct.benchmarks.list)) ? acct.benchmarks.list : [];
+      const cur = Array.isArray(ui.bmPackSelected)
+        ? ui.bmPackSelected.slice()
+        : list.map((item) => String(item && item.handle || '').toLowerCase()).filter(Boolean);
+      const idx = cur.indexOf(low);
+      if (idx >= 0) cur.splice(idx, 1);
+      else cur.push(low);
+      ui.bmPackSelected = cur;
+      ui.bmPackNotice = '';
+    } else if (act === 'bm-pack-toggle-cards') {
+      ui.bmPackIncludeCards = b.tagName === 'INPUT' ? Boolean(b.checked) : !(ui.bmPackIncludeCards !== false);
+      ui.bmPackNotice = '';
+      return;
+    } else if (act === 'bm-pack-toggle-update-cards') {
+      ui.bmPackUpdateCards = b.tagName === 'INPUT' ? Boolean(b.checked) : !ui.bmPackUpdateCards;
+      return;
+    } else if (act === 'bm-pack-copy') {
+      if (!B || !acct) return;
+      const list = (acct.benchmarks && Array.isArray(acct.benchmarks.list)) ? acct.benchmarks.list : [];
+      const selSet = Array.isArray(ui.bmPackSelected)
+        ? new Set(ui.bmPackSelected.map((x) => String(x || '').toLowerCase()))
+        : new Set(list.map((x) => String(x && x.handle || '').toLowerCase()));
+      const selected = list.filter((item) => item && selSet.has(String(item.handle || '').toLowerCase()));
+      if (!selected.length) return;
+      const lang = V.resolveLang(settings && settings.lang);
+      const pack = B.exportBenchmarkPack(selected, {
+        includeStyleCards: ui.bmPackIncludeCards !== false,
+        lang,
+      });
+      const copied = await copyTextToClipboard(pack.shareText);
+      ui.bmPackNotice = copied
+        ? V.L(`已复制 ${pack.count} 位分身包，可直接发给好友或微信群`, `Copied ${pack.count}-creator pack — paste to share`)
+        : V.L('复制失败，请检查浏览器剪贴板权限', 'Copy failed — check clipboard permission');
+    } else if (act === 'bm-pack-confirm-import') {
+      if (!B || !handle || !acct) return;
+      const inp = shadow && shadow.querySelector('.bm-pack-inp');
+      const raw = inp ? inp.value : ui.bmPackInput;
+      const parsed = B.parseBenchmarkPack(raw);
+      if (!parsed || !parsed.ok) {
+        ui.bmPackNotice = V.L('未识别到有效的分身分享码', 'Invalid share pack code');
+        render();
+        return;
+      }
+      const now = Date.now();
+      let res = { addedHandles: [], updatedHandles: [], skippedHandles: [] };
+      acct = await S.update(handle, (a) => {
+        res = B.importBenchmarkPack(a, parsed, {
+          updateExistingStyleCard: Boolean(ui.bmPackUpdateCards),
+          now,
+        });
+      });
+      ui.bmPackInput = '';
+      ui.bmPackMode = null;
+      ui.bmAddOpen = false;
+      ui.bmPackNotice = '';
+      render();
+      scheduleAutoCloudSync();
+      if (res.addedHandles.length && !isRateLimited()) {
+        const targets = res.addedHandles
+          .slice(0, 8)
+          .map((h) => B.findBenchmark(acct, h))
+          .filter(Boolean);
+        if (targets.length) syncBenchmarkBatch(targets);
+      }
+      return;
     } else if (act === 'bm-refresh-one') {
       if (v) fetchBenchmarkOne(v);
       return;
@@ -2650,6 +5092,7 @@
       if (B && v) {
         acct = await S.update(handle, (a) => { B.removeBenchmark(a, v); });
         ui.bmDetailHandle = null;
+        scheduleAutoCloudSync();
       }
     } else if (act === 'bm-sync-all') {
       const list = (acct && acct.benchmarks && acct.benchmarks.list) || [];
@@ -2672,16 +5115,92 @@
       }
       if (src) openCopilotForSource(src, settings && settings.copilotTemplate);
       return;
+    } else if (act === 'copilot-voice') {
+      if (!ui.copilot || ui.copilot.loading) return;
+      await switchCopilotVoice(v || '');
+      return;
+    } else if (act === 'copilot-voice-refresh') {
+      const targetH = v || (ui.copilot && ui.copilot.voiceHandle);
+      if (targetH) fetchBenchmarkOne(targetH);
+      return;
+    } else if (act === 'copilot-go-bm') {
+      if (ui.copilot) ui.copilot.open = false;
+      ui.bmDetailHandle = null;
+      ui.bmAddOpen = true;
+      settings = await S.saveSettings({ panelTab: 'benchmarks' });
+      render();
+      return;
+    } else if (act === 'copilot-quick-voice-toggle') {
+      if (!ui.copilot) return;
+      ui.copilot.quickVoiceOpen = !ui.copilot.quickVoiceOpen;
+      ui.copilot.quickVoiceError = '';
+      renderCopilotUi();
+      return;
+    } else if (act === 'copilot-quick-voice-submit' || act === 'copilot-quick-voice-author') {
+      if (!ui.copilot || !B || !handle || !acct) return;
+      const rootScope = copilotWrap && copilotWrap.contains(b) ? copilotShadow : shadow;
+      const inp = rootScope && rootScope.querySelector('.cp-quick-voice-inp');
+      const raw = act === 'copilot-quick-voice-author' ? v : (inp ? inp.value : ui.copilot.quickVoiceDraft);
+      const h = B.normalizeHandle(raw);
+      if (!h) {
+        ui.copilot.quickVoiceError = V.L('请输入有效的 @handle 或主页链接', 'Enter a valid @handle or x.com URL');
+        renderCopilotUi();
+        return;
+      }
+      const now = Date.now();
+      const src = ui.copilot.source || {};
+      const meta = { handle: h, track: 'custom' };
+      if (src.authorHandle && src.authorHandle.toLowerCase() === h.toLowerCase() && src.authorName) {
+        meta.name = src.authorName;
+      }
+      acct = await S.update(handle, (a) => {
+        B.addBenchmark(a, meta, now);
+      });
+      scheduleAutoCloudSync();
+      ui.copilot.quickVoiceDraft = '';
+      ui.copilot.quickVoiceOpen = false;
+      ui.copilot.quickVoiceError = '';
+      await switchCopilotVoice(h);
+      return;
+    } else if (act === 'copilot-style-card-open') {
+      const targetH = v || (ui.copilot && ui.copilot.voiceHandle);
+      const bm = B && acct && targetH ? B.findBenchmark(acct, targetH) : null;
+      if (!bm) return;
+      if (!bm.styleCard || !String(bm.styleCard.text || '').trim()) {
+        extractStyleCardForBenchmark(bm.handle);
+        return;
+      }
+      if (ui.copilot) ui.copilot.open = false;
+      ui.bmDetailHandle = bm.handle;
+      ui.bmStyleEditing = false;
+      settings = await S.saveSettings({ panelTab: 'benchmarks' });
+      render();
+      return;
     } else if (act === 'copilot-tpl') {
       if (!ui.copilot || !v || ui.copilot.templateId === v) return;
+      cacheCurrentCopilotDraft();
       ui.copilot.templateId = v;
-      settings = await S.saveSettings({ copilotTemplate: v });
-      if (isPanelAllowed() && handle && acct && settings) render();
-      else renderCopilotPortal();
+      tryRestoreCachedDraft();
+      const isReply = ui.copilot.mode === 'reply' || Boolean(ui.copilot.source && ui.copilot.source.isReply);
+      if (v !== 'voice_native') {
+        settings = await S.saveSettings(isReply ? { copilotReplyTemplate: v } : { copilotTemplate: v });
+      }
+      renderCopilotUi();
       return;
     } else if (act === 'copilot-start' || act === 'copilot-tpl-regen') {
       if (!ui.copilot) return;
       generateCopilotDraft(false);
+      return;
+    } else if (act === 'copilot-topic-clear') {
+      if (!ui.copilot) return;
+      ui.copilot.topic = '';
+      const rootScope = copilotWrap && copilotWrap.contains(b) ? copilotShadow : shadow;
+      const inp = rootScope && rootScope.querySelector('.cp-topic-inp');
+      if (inp) inp.value = '';
+      if (isPanelAllowed() && handle && acct && settings) render();
+      else renderCopilotPortal();
+      const nextInp = rootScope && rootScope.querySelector('.cp-topic-inp');
+      if (nextInp && typeof nextInp.focus === 'function') nextInp.focus();
       return;
     } else if (act === 'copilot-idea-clear') {
       if (!ui.copilot) return;
@@ -2702,13 +5221,74 @@
       const normIdea = C && typeof C.normalizeIdea === 'function'
         ? C.normalizeIdea
         : (s) => String(s || '').replace(/\r\n?/g, '\n').trim();
+      const normTopic = C && typeof C.normalizeTopic === 'function'
+        ? C.normalizeTopic
+        : (s) => String(s || '').replace(/\s+/g, ' ').trim();
       const switched = Boolean(
         ui.copilot &&
         ui.copilot.generatedTemplateId &&
         (ui.copilot.generatedTemplateId !== ui.copilot.templateId ||
-          normIdea(ui.copilot.idea) !== normIdea(ui.copilot.generatedIdea))
+          String(ui.copilot.generatedVoiceHandle || '').toLowerCase() !== String(ui.copilot.voiceHandle || '').toLowerCase() ||
+          normIdea(ui.copilot.idea) !== normIdea(ui.copilot.generatedIdea) ||
+          normTopic(ui.copilot.topic) !== normTopic(ui.copilot.generatedTopic))
       );
       generateCopilotDraft(!switched);
+      return;
+    } else if (act === 'copilot-breakdown-regen') {
+      if (!ui.copilot || ui.copilot.loading) return;
+      generateCopilotBreakdown(true);
+      return;
+    } else if (act === 'copilot-breakdown-copy') {
+      if (!ui.copilot || !ui.copilot.breakdown) return;
+      const copyStr = formatBreakdownCopyText(ui.copilot.breakdown);
+      if (!copyStr) return;
+      try {
+        if (navigator && navigator.clipboard && navigator.clipboard.writeText) {
+          await navigator.clipboard.writeText(copyStr);
+        }
+        ui.copilot.fillNote = V.L('已复制爆款拆解', 'Breakdown copied');
+        ui.copilot.fillNoteKind = '';
+      } catch (e) {
+        ui.copilot.fillNote = V.L('复制失败，请手动选中复制', 'Copy failed — please copy manually');
+        ui.copilot.fillNoteKind = 'err';
+      }
+      renderCopilotUi();
+      return;
+    } else if (act === 'copilot-breakdown-to-draft') {
+      if (!ui.copilot || !ui.copilot.breakdown) return;
+      const cp = ui.copilot;
+      const bd = cp.breakdown;
+      const lang = V.resolveLang(settings && settings.lang);
+      const angleSeed = (C && typeof C.buildBreakdownIdeaSeed === 'function')
+        ? C.buildBreakdownIdeaSeed(bd, lang)
+        : String(bd.formula || bd.hook || bd.reuse || bd.why || bd.raw || '').trim();
+      const maxIdea = C && C.MAX_IDEA_LEN ? C.MAX_IDEA_LEN : 500;
+      const voiceHandle = resolveInitialVoiceHandle();
+      cp.mode = 'post';
+      cp.freeWrite = false;
+      cp.fromBreakdown = true;
+      cp.source = Object.assign({}, cp.source || {}, { isReply: false });
+      cp.voiceHandle = voiceHandle;
+      cp.templateId = voiceHandle ? 'voice_native' : ((settings && settings.copilotTemplate) || 'contrarian');
+      cp.generatedTemplateId = '';
+      cp.generatedVoiceHandle = '';
+      cp.generatedIdea = '';
+      cp.generatedTopic = '';
+      cp.topic = '';
+      cp.idea = angleSeed.slice(0, maxIdea);
+      cp.loading = false;
+      cp.error = '';
+      cp.needWarmup = false;
+      cp.fillNote = '';
+      cp.fillNoteKind = '';
+      cp.drafts = [];
+      cp.angles = [];
+      cp.text = '';
+      cp.userEdited = false;
+      renderCopilotUi();
+      if (typeof requestAnimationFrame === 'function') {
+        requestAnimationFrame(() => focusTopicInputAtEnd());
+      }
       return;
     } else if (act === 'copilot-persona-toggle') {
       if (!ui.copilot) return;
@@ -2747,7 +5327,8 @@
           if (nextParts) copilotLastPersona = nextParts.personaHtml;
         }
         positionCopilotPortal();
-        setTimeout(scheduleCopilotPos, 210);
+        syncCopilotMascot();
+        setTimeout(() => { scheduleCopilotPos(); syncCopilotMascot(); }, 210);
         return;
       }
     } else if (act === 'copilot-persona-clear') {
@@ -2773,17 +5354,43 @@
       ui.copilot.fillNote = cleanVal
         ? V.L('已保存小精灵设定，写稿时优先按你的设定执行', 'Spirit instructions saved with top priority')
         : V.L('已保存为默认写法', 'Saved default spirit style');
-    } else if (act === 'copilot-fill') {
-      if (!ui.copilot) return;
+    } else if (act === 'copilot-fill' || act === 'copilot-publish') {
+      if (!ui.copilot || ui.copilot.publishing || ui.copilot.loading) return;
+      const autoPublish = act === 'copilot-publish';
       const list = Array.isArray(ui.copilot.drafts) ? ui.copilot.drafts : [];
       const textToFill = String(list[ui.copilot.draftIdx] || ui.copilot.text || '').trim();
       if (!textToFill) return;
       const src = ui.copilot.source || {};
-      const quoteUrl = ui.copilot.templateId === 'quote' && src.url ? src.url : null;
+      const isReply = ui.copilot.mode === 'reply' || Boolean(src && src.isReply);
+      const quoteUrl = !isReply && ui.copilot.templateId === 'quote' && src.url ? src.url : null;
+      let replyButton = null;
+      if (isReply && ui.copilot.replyTargetEl && ui.copilot.replyTargetEl.querySelector) {
+        const replyEl = ui.copilot.replyTargetEl;
+        replyButton = replyEl.querySelector('[data-testid="reply"]');
+        if (!replyButton) {
+          const grp = replyEl.querySelector('[role="group"]');
+          if (grp && grp.querySelectorAll) {
+            replyButton = [...grp.querySelectorAll('button, [role="button"]')]
+              .find((el) => !el.hasAttribute('data-xguru-write-btn')) || null;
+          }
+        }
+      }
+      const fillOpts = isReply
+        ? { replyToId: src.id || '', replyButton, inlineComposerEl: ui.copilot.inlineComposerEl || null, autoPublish }
+        : { quoteUrl, autoPublish };
+      if (autoPublish) {
+        ui.copilot.publishing = true;
+        ui.copilot.fillNote = '';
+        ui.copilot.fillNoteKind = '';
+        if (isPanelAllowed() && handle && acct && settings) render();
+        else renderCopilotPortal();
+      }
       const r = window.XP.share && typeof window.XP.share.fillComposerText === 'function'
-        ? await window.XP.share.fillComposerText(textToFill, { quoteUrl })
+        ? await window.XP.share.fillComposerText(textToFill, fillOpts)
         : { ok: false };
-      if (C && handle && acct) {
+      if (!ui.copilot) return;
+      ui.copilot.publishing = false;
+      if (C && handle && acct && (r.ok || r.published)) {
         acct = await S.update(handle, (a) => {
           C.recordAdoptedDraft(a, {
             text: textToFill,
@@ -2791,22 +5398,324 @@
             sourceType: src.sourceType || 'radar',
             sourceHandle: src.authorHandle || '',
             sourceId: src.id || '',
+            voiceHandle: ui.copilot.voiceHandle || '',
           }, Date.now());
         });
       }
-      ui.copilot.fillNote = r.ok
-        ? V.L('已带入 X 发帖框，确认无误后点击发布即可', 'Loaded into X composer — review and post')
-        : V.L('已打开发帖页并带入草稿', 'Opened X composer with draft');
-      render();
+      if (autoPublish) {
+        if (r.published) {
+          ui.copilot.fillNoteKind = 'ok';
+          ui.copilot.fillNote = isReply
+            ? V.L('已一键发布回复到 X', 'Reply posted on X')
+            : V.L('已一键发布到 X', 'Posted on X');
+        } else if (r.needsCheck) {
+          ui.copilot.fillNoteKind = 'err';
+          ui.copilot.fillNote = V.L('已提交，请在 X 页面确认是否发布成功', 'Submitted — please check on X');
+        } else if (r.intent) {
+          ui.copilot.fillNoteKind = 'ok';
+          ui.copilot.fillNote = isReply
+            ? V.L('未找到页内回复框，已打开回复页带入草稿', 'Opened X reply composer with draft')
+            : V.L('未找到页内发帖框，已打开发帖页带入草稿', 'Opened X composer with draft');
+        } else {
+          ui.copilot.fillNoteKind = 'err';
+          ui.copilot.fillNote = isReply
+            ? V.L('未能自动发送，请改点「填入回复」后手动发送', 'Could not auto-send — use Fill reply instead')
+            : V.L('未能自动发布，请改点「填入到 X」后手动发布', 'Could not auto-post — use Fill in X instead');
+        }
+      } else {
+        ui.copilot.fillNoteKind = 'ok';
+        ui.copilot.fillNote = isReply
+          ? (r.ok
+            ? V.L('已填入 X 回复框，确认无误后点击回复即可', 'Loaded into X reply box — review and reply')
+            : V.L('已打开回复页并带入草稿', 'Opened X reply composer with draft'))
+          : (r.ok
+            ? V.L('已填入 X 发帖框，确认无误后点击发布即可', 'Loaded into X composer — review and post')
+            : V.L('已打开发帖页并带入草稿', 'Opened X composer with draft'));
+      }
+      if (isPanelAllowed() && handle && acct && settings) render();
+      else renderCopilotPortal();
       return;
+    } else if (act === 'copilot-mute-toggle') {
+      if (ui.copilot) ui.copilot.muteMenuOpen = !ui.copilot.muteMenuOpen;
+      if (isPanelAllowed() && handle && acct && settings) render();
+      else renderCopilotPortal();
+      return;
+    } else if (act === 'copilot-snooze') {
+      if (C && handle && acct) {
+        const now = Date.now();
+        const until = typeof C.calcSnoozeUntil === 'function'
+          ? C.calcSnoozeUntil(v === '2h' ? '2h' : 'today', now, currentTz())
+          : now + (v === '2h' ? 2 : 24) * 3600000;
+        acct = await S.update(handle, (a) => {
+          C.ensureCopilotState(a).mutedUntil = until;
+        });
+      }
+      if (ui.copilot) {
+        ui.copilot.open = false;
+        ui.copilot.muteMenuOpen = false;
+      }
+    } else if (act === 'copilot-peek-freq') {
+      const nextFreq = v === 'low' ? 'low' : 'normal';
+      settings = await S.saveSettings({ copilotPeekFreq: nextFreq });
+      if (ui.copilot) {
+        ui.copilot.muteMenuOpen = false;
+        ui.copilot.fillNoteKind = '';
+        ui.copilot.fillNote = nextFreq === 'low'
+          ? V.L('已降低自动弹出频率（每天最多 1 次，仅大爆点提醒）', 'Switched to low frequency (max 1/day, major hits only)')
+          : V.L('已恢复小精灵正常提醒频率', 'Restored normal alert frequency');
+      }
+      if (isPanelAllowed() && handle && acct && settings) render();
+      else renderCopilotPortal();
+      return;
+    } else if (act === 'copilot-peek-off') {
+      settings = await S.saveSettings({ copilotAutoPeek: false });
+      if (ui.copilot) {
+        ui.copilot.open = false;
+        ui.copilot.muteMenuOpen = false;
+      }
     } else if (act === 'copilot-mute') {
       if (C && handle && acct) {
         const now = Date.now();
+        const until = typeof C.calcSnoozeUntil === 'function' ? C.calcSnoozeUntil('today', now, currentTz()) : now + 24 * 3600000;
         acct = await S.update(handle, (a) => {
-          C.ensureCopilotState(a).mutedUntil = now + 24 * 3600000;
+          C.ensureCopilotState(a).mutedUntil = until;
         });
       }
-      ui.copilot.open = false;
+      if (ui.copilot) {
+        ui.copilot.open = false;
+        ui.copilot.muteMenuOpen = false;
+      }
+    } else if (act === 'reply-guard-open') {
+      openReplyGuardModal();
+      return;
+    } else if (act === 'rg-settings-open') {
+      openReplyGuardSettingsModal();
+      return;
+    } else if (act === 'rg-settings-close') {
+      closeReplyGuardSettingsModal();
+      return;
+    } else if (act === 'rg-settings-scan') {
+      if (ui.replyGuard) ui.replyGuard.settingsModalOpen = false;
+      ui.showSettings = false;
+      ui.settingsTab = 'general';
+      openReplyGuardModal();
+      if (ui.replyGuard && !ui.replyGuard.loading) runReplyGuardScan({ trigger: 'manual' });
+      renderSoon();
+      return;
+    } else if (act === 'rg-set-opt') {
+      const grp = b.closest('.segs');
+      if (grp) {
+        grp.querySelectorAll('[data-act="rg-set-opt"]').forEach((el) => el.classList.toggle('on', el === b));
+      }
+      const k = b.dataset.k;
+      if (k === 'replyGuardWindowHours' || k === 'replyGuardBatchLimit') {
+        settings = await S.saveSettings({ [k]: Number(v) });
+      } else if (k === 'replyGuardPeekFreq') {
+        settings = await S.saveSettings({ replyGuardPeekFreq: v === 'low' ? 'low' : 'normal' });
+      }
+      renderRgModalPortal();
+      renderSoon();
+      return;
+    } else if (act === 'rg-voice') {
+      const cleanVoice = String(v || '').replace(/^@+/, '').trim();
+      settings = await S.saveSettings({ replyGuardVoiceHandle: cleanVoice });
+      if (cleanVoice && B && handle && acct) {
+        const bm = B.findBenchmark(acct, cleanVoice);
+        if (bm) {
+          acct = await S.update(handle, (a) => {
+            B.markBenchmarkVoiceUsed(a, bm.handle, Date.now());
+          });
+          if ((!Array.isArray(bm.posts) || !bm.posts.length) && !isRateLimited()) {
+            fetchBenchmarkOne(bm.handle);
+          }
+        }
+      }
+      renderRgModalPortal();
+      renderSoon();
+      return;
+    } else if (act === 'rg-quick-voice-toggle') {
+      if (!ui.replyGuard) return;
+      ui.replyGuard.quickVoiceOpen = !ui.replyGuard.quickVoiceOpen;
+      ui.replyGuard.quickVoiceError = '';
+      renderRgModalPortal();
+      return;
+    } else if (act === 'rg-quick-voice-submit') {
+      if (!ui.replyGuard || !B || !handle || !acct) return;
+      const inp = rgShadow && rgShadow.querySelector('.cp-quick-voice-inp');
+      const h = B.normalizeHandle(inp ? inp.value : ui.replyGuard.quickVoiceDraft);
+      if (!h) {
+        ui.replyGuard.quickVoiceError = V.L('请输入有效的 @handle 或主页链接', 'Enter a valid @handle or x.com URL');
+        renderRgModalPortal();
+        return;
+      }
+      acct = await S.update(handle, (a) => {
+        B.addBenchmark(a, { handle: h, track: 'custom' }, Date.now());
+        B.markBenchmarkVoiceUsed(a, h, Date.now());
+      });
+      settings = await S.saveSettings({ replyGuardVoiceHandle: h });
+      ui.replyGuard.quickVoiceDraft = '';
+      ui.replyGuard.quickVoiceOpen = false;
+      ui.replyGuard.quickVoiceError = '';
+      if (!isRateLimited()) fetchBenchmarkOne(h);
+      renderRgModalPortal();
+      renderSoon();
+      return;
+    } else if (act === 'rg-voice-refresh') {
+      const targetH = v || (settings && settings.replyGuardVoiceHandle);
+      if (targetH) fetchBenchmarkOne(targetH);
+      return;
+    } else if (act === 'rg-style-card-open') {
+      const targetH = v || (settings && settings.replyGuardVoiceHandle);
+      const bm = B && acct && targetH ? B.findBenchmark(acct, targetH) : null;
+      if (!bm) return;
+      if (!bm.styleCard || !String(bm.styleCard.text || '').trim()) {
+        extractStyleCardForBenchmark(bm.handle);
+        return;
+      }
+      closeReplyGuardSettingsModal();
+      ui.showSettings = false;
+      ui.bmDetailHandle = bm.handle;
+      ui.bmStyleEditing = false;
+      settings = await S.saveSettings({ panelTab: 'benchmarks' });
+      render();
+      return;
+    } else if (act === 'rg-go-bm') {
+      closeReplyGuardSettingsModal();
+      ui.showSettings = false;
+      ui.bmDetailHandle = null;
+      ui.bmAddOpen = true;
+      settings = await S.saveSettings({ panelTab: 'benchmarks' });
+      render();
+      return;
+    } else if (act === 'rg-open-modal') {
+      openReplyGuardModal();
+      return;
+    } else if (act === 'rg-peek-close') {
+      if (ui.replyGuard) {
+        ui.replyGuard.peekOpen = false;
+        ui.replyGuard.muteMenuOpen = false;
+      }
+      renderCopilotPortal();
+      return;
+    } else if (act === 'rg-close') {
+      closeReplyGuardModal();
+      return;
+    } else if (act === 'rg-rescan') {
+      runReplyGuardScan({ trigger: 'manual' });
+      return;
+    } else if (act === 'rg-open-settings') {
+      closeReplyGuardModal();
+      ui.showSettings = true;
+      ui.showPro = false;
+      ui.settingsTab = 'spirit';
+      openReplyGuardSettingsModal();
+      syncMount();
+    } else if (act === 'rg-decide') {
+      const target = ui.replyGuard && (ui.replyGuard.items || []).find((x) => String(x.id) === String(b.dataset.id));
+      if (target && target.sendStatus !== 'sent' && !(ui.replyGuard && ui.replyGuard.sending)) {
+        target.decision = v === 'reply' || v === 'blacklist' ? v : 'skip';
+        ui.replyGuard.pendingCount = ui.replyGuard.items.filter((x) => x.decision === 'reply' && x.sendStatus !== 'sent').length;
+        renderRgModalPortal();
+      }
+      return;
+    } else if (act === 'rg-bl-reason') {
+      const target = ui.replyGuard && (ui.replyGuard.items || []).find((x) => String(x.id) === String(b.dataset.id));
+      if (target && target.sendStatus !== 'sent') {
+        target.blacklistReason = RG ? RG.normalizeReason(v) : v;
+        renderRgModalPortal();
+      }
+      return;
+    } else if (act === 'rg-regen-one') {
+      regenerateOneReplyGuardCard(v);
+      return;
+    } else if (act === 'rg-select-normal') {
+      if (ui.replyGuard && Array.isArray(ui.replyGuard.items)) {
+        for (const it of ui.replyGuard.items) {
+          if (it.sendStatus === 'sent') continue;
+          it.decision = it.risk === 'none' && String(it.replyText || '').trim() ? 'reply' : 'skip';
+        }
+        ui.replyGuard.pendingCount = ui.replyGuard.items.filter((x) => x.decision === 'reply' && x.sendStatus !== 'sent').length;
+        renderRgModalPortal();
+      }
+      return;
+    } else if (act === 'rg-skip-all') {
+      if (ui.replyGuard && Array.isArray(ui.replyGuard.items)) {
+        for (const it of ui.replyGuard.items) {
+          if (it.sendStatus === 'sent') continue;
+          it.decision = 'skip';
+        }
+        ui.replyGuard.pendingCount = 0;
+        renderRgModalPortal();
+      }
+      return;
+    } else if (act === 'rg-send-batch') {
+      executeBatchReplySend();
+      return;
+    } else if (act === 'rg-send-stop') {
+      if (ui.replyGuard) ui.replyGuard.stopRequested = true;
+      renderRgModalPortal();
+      return;
+    } else if (act === 'rg-mute-toggle') {
+      if (ui.replyGuard) ui.replyGuard.muteMenuOpen = !ui.replyGuard.muteMenuOpen;
+      if (ui.replyGuard && ui.replyGuard.modalOpen) renderRgModalPortal();
+      else renderCopilotPortal();
+      return;
+    } else if (act === 'rg-snooze') {
+      if (RG && handle && acct) {
+        const now = Date.now();
+        const until = RG.calcSnoozeUntil(v === '2h' ? '2h' : 'today', now, currentTz());
+        acct = await S.update(handle, (a) => { RG.ensureReplyGuardState(a).mutedUntil = until; });
+      }
+      if (ui.replyGuard) {
+        ui.replyGuard.peekOpen = false;
+        ui.replyGuard.muteMenuOpen = false;
+        if (ui.replyGuard.modalOpen) closeReplyGuardModal();
+      }
+      renderCopilotPortal();
+    } else if (act === 'rg-peek-freq') {
+      const nextFreq = v === 'low' ? 'low' : 'normal';
+      settings = await S.saveSettings({ replyGuardPeekFreq: nextFreq });
+      if (ui.replyGuard) {
+        ui.replyGuard.muteMenuOpen = false;
+        ui.replyGuard.noticeKind = '';
+        ui.replyGuard.notice = nextFreq === 'low'
+          ? V.L('已降低评论巡检频率（每天最多 1 批）', 'Switched reply patrol to low frequency (max 1/day)')
+          : V.L('已恢复评论巡检正常频率', 'Restored normal reply patrol frequency');
+        if (ui.replyGuard.modalOpen) renderRgModalPortal();
+        else renderCopilotPortal();
+      }
+      return;
+    } else if (act === 'rg-peek-off') {
+      settings = await S.saveSettings({ replyGuardAutoPeek: false });
+      if (ui.replyGuard) {
+        ui.replyGuard.peekOpen = false;
+        ui.replyGuard.muteMenuOpen = false;
+      }
+      renderCopilotPortal();
+    } else if (act === 'set-rg-freq-normal') {
+      settings = await S.saveSettings({ replyGuardPeekFreq: 'normal' });
+    } else if (act === 'rg-bl-add') {
+      const inp = (rgShadow && rgShadow.querySelector('[data-rg-bl-inp]')) || (shadow && shadow.querySelector('[data-rg-bl-inp]'));
+      const clean = RG && inp ? RG.normalizeHandle(inp.value) : '';
+      if (!clean || !handle || !acct) return;
+      acct = await S.update(handle, (a) => {
+        RG.addToBlacklist(a, { handle: clean, reason: 'skip' }, Date.now());
+      });
+      if (inp) inp.value = '';
+      if (ui.replyGuard && ui.replyGuard.settingsModalOpen) {
+        renderRgModalPortal();
+        return;
+      }
+    } else if (act === 'rg-bl-remove') {
+      if (RG && v && handle && acct) {
+        acct = await S.update(handle, (a) => { RG.removeFromBlacklist(a, v); });
+      }
+      if (ui.replyGuard && ui.replyGuard.settingsModalOpen) {
+        renderRgModalPortal();
+        return;
+      }
+    } else if (act === 'set-peek-freq-normal') {
+      settings = await S.saveSettings({ copilotPeekFreq: 'normal' });
     } else if (act === 'copilot-close') {
       if (ui.copilot) ui.copilot.open = false;
     } else if (act === 'set-mode') {
@@ -2816,11 +5725,19 @@
         grp.querySelectorAll('.mode-card').forEach((el) => el.classList.toggle('on', el === b));
       }
       return;
-    } else if (act === 'tab') settings = await S.saveSettings({ tab: v });
-    else if (act === 'range') settings = await S.saveSettings({ range: Number(v) });
-    else if (act === 'sort') settings = await S.saveSettings({ sortBy: v });
-    else if (act === 'save-settings') {
+    } else if (act === 'tab') {
+      settings = await S.saveSettings({ tab: v });
+      scheduleTopFormulaCheck(600);
+    } else if (act === 'range') {
+      settings = await S.saveSettings({ range: Number(v) });
+      scheduleTopFormulaCheck(600);
+    } else if (act === 'sort') {
+      settings = await S.saveSettings({ sortBy: v });
+      scheduleTopFormulaCheck(600);
+    } else if (act === 'save-settings') {
       const patch = {};
+      let clearCopilotMute = false;
+      let clearRgMute = false;
       shadow.querySelectorAll('input[data-set]').forEach((i) => {
         let n = Number(i.value);
         if (!Number.isFinite(n) || n <= 0) return;
@@ -2833,8 +5750,34 @@
       shadow.querySelectorAll('[data-set-choice]').forEach((grp) => {
         if (grp.dataset.val) patch[grp.dataset.setChoice] = grp.dataset.val;
       });
+      shadow.querySelectorAll('[data-set-select]').forEach((el) => {
+        if (!el.dataset.setSelect) return;
+        const val = el.tagName === 'SELECT' ? el.value : el.dataset.val;
+        patch[el.dataset.setSelect] = String(val || '').trim() || 'auto';
+      });
       shadow.querySelectorAll('input[data-set-bool]').forEach((cb) => {
-        patch[cb.dataset.setBool] = !!cb.checked;
+        const key = cb.dataset.setBool;
+        if (key === 'copilotAutoPeek') {
+          if (cb.checked) {
+            patch.copilotAutoPeek = true;
+            clearCopilotMute = true;
+          } else if (cb.dataset.wasMuted === '1' && cb.dataset.changed !== '1') {
+            // 仅处于今日免打扰且用户未手动改开关时保留 24h 免打扰，不改成永久关闭
+          } else {
+            patch.copilotAutoPeek = false;
+          }
+        } else if (key === 'replyGuardAutoPeek') {
+          if (cb.checked) {
+            patch.replyGuardAutoPeek = true;
+            clearRgMute = true;
+          } else if (cb.dataset.wasMuted === '1' && cb.dataset.changed !== '1') {
+            // 保持免打扰截止时间不变
+          } else {
+            patch.replyGuardAutoPeek = false;
+          }
+        } else {
+          patch[key] = !!cb.checked;
+        }
       });
       shadow.querySelectorAll('input[data-set-str]').forEach((i) => {
         patch[i.dataset.setStr] = String(i.value || '').trim();
@@ -2855,9 +5798,32 @@
           await chrome.permissions.request({ origins: [`${u.protocol}//${u.host}/*`] });
         } catch (e) { /* 忽略 */ }
       }
+      const prevTz = currentTz();
       settings = await S.saveSettings(patch);
+      const nextTz = currentTz();
+      if (nextTz !== prevTz && handle && acct) {
+        acct = await S.update(handle, (a) => {
+          S.recordPostSnaps(a, a.posts || [], Date.now(), nextTz);
+        });
+      }
+      if (clearCopilotMute && C && handle && acct && acct.copilot && acct.copilot.mutedUntil > 0) {
+        acct = await S.update(handle, (a) => {
+          C.ensureCopilotState(a).mutedUntil = 0;
+        });
+      }
+      if (clearRgMute && RG && handle && acct && acct.replyGuard && acct.replyGuard.mutedUntil > 0) {
+        acct = await S.update(handle, (a) => {
+          RG.ensureReplyGuardState(a).mutedUntil = 0;
+        });
+      }
       ui.showSettings = false;
+      ui.settingsTab = 'general';
+      formulaFailUntil.clear();
       syncMount();
+      syncFeedWriteButtons();
+      syncFeedVelocityBadges();
+      if (settings.copilotFeedBtn !== false || settings.feedVelocityBadge !== false) scheduleTimelineScan();
+      scheduleTopFormulaCheck(600);
     } else if (act === 'clear') {
       if (!confirm(V.L('清空 蓝V大神 在本机保存的所有数据？', 'Clear all XGuru data stored on this device?'))) return;
       await S.clearAll();
@@ -2865,6 +5831,7 @@
       settings = await S.loadSettings();
       acct = await S.load(handle);
       ui.showSettings = false;
+      ui.settingsTab = 'general';
       ui.dismissOnboard = false;
       ui.dismissSpotlight = false;
       ui.celebrateModal = false;
@@ -2922,7 +5889,12 @@
   /* 其他标签页或本页写入存储后同步刷新 */
   chrome.storage.onChanged.addListener(async (changes, area) => {
     if (area !== 'local') return;
-    if (changes.settings) settings = Object.assign({}, S.DEFAULT_SETTINGS, changes.settings.newValue || {});
+    if (changes.settings) {
+      settings = Object.assign({}, S.DEFAULT_SETTINGS, changes.settings.newValue || {});
+      syncFeedWriteButtons();
+      syncFeedVelocityBadges();
+      if (settings.copilotFeedBtn !== false || settings.feedVelocityBadge !== false) scheduleTimelineScan();
+    }
     if (handle && changes['acct:' + handle.toLowerCase()]) {
       acct = changes['acct:' + handle.toLowerCase()].newValue || S.emptyAccount(handle);
       await syncOnboardingState();
@@ -2936,16 +5908,36 @@
     checkAutoSync();
     checkRadarAutoSync();
     checkBenchmarkAutoSync();
+    checkReplyGuardAutoScan();
   }, 30000);
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible') {
       checkAutoSync();
       checkRadarAutoSync();
       checkBenchmarkAutoSync();
+      checkReplyGuardAutoScan();
+      scheduleTopFormulaCheck(800);
     }
   });
   window.addEventListener('keydown', (ev) => {
-    if (ev.key === 'Escape') hideTip();
+    if (ev.key === 'Escape') {
+      hideTip();
+      hideVelocityPopover(true);
+    }
+    if (ev.key === 'Escape' && ui.replyGuard && ui.replyGuard.settingsModalOpen) {
+      closeReplyGuardSettingsModal();
+      return;
+    }
+    if (ev.key === 'Escape' && ui.replyGuard && ui.replyGuard.modalOpen) {
+      closeReplyGuardModal();
+      return;
+    }
+    if (ev.key === 'Escape' && ui.replyGuard && ui.replyGuard.peekOpen) {
+      ui.replyGuard.peekOpen = false;
+      ui.replyGuard.muteMenuOpen = false;
+      renderCopilotPortal();
+      return;
+    }
     if (ev.key === 'Escape' && ui.copilot && ui.copilot.open) {
       ui.copilot.open = false;
       renderSoon();
@@ -2955,6 +5947,7 @@
       closeExposureModal();
     } else if (ev.key === 'Escape' && ui.showSettings) {
       ui.showSettings = false;
+      ui.settingsTab = 'general';
       ui.exportNote = '';
       renderSoon();
     } else if (ev.key === 'Escape' && ui.celebrateModal) {
@@ -2981,6 +5974,7 @@
 
   window.addEventListener('resize', () => {
     hideTip();
+    hideVelocityPopover(true);
     if (host) syncMount();
     if (isEmbedded) applyEmbedMetrics();
     else if (isFloatingHost()) applyPos();
@@ -2989,6 +5983,7 @@
   });
   window.addEventListener('scroll', () => {
     hideTip();
+    hideVelocityPopover(true);
     scheduleCopilotPos();
     scheduleSpotlight();
   }, true);
@@ -3002,31 +5997,460 @@
     if (handle && acct && settings) render();
   });
 
-  /* ---------- 信息流推文旁「帮我写稿」小精灵入口 ---------- */
+  /* ---------- 信息流推文流速徽章与悬停仪表盘 ---------- */
+  const FEED_VEL_STYLE_ID = 'xguru-feed-vel-style';
+  const FEED_VEL_CSS = `
+    .xguru-vel-badge {
+      position: relative; z-index: 1;
+      margin-left: auto; margin-right: 4px; flex: 0 0 auto; align-self: center;
+      display: inline-flex; align-items: center; gap: 4px; height: 20px; padding: 2px 7px 2px 6px;
+      border-radius: 999px; border: 0; box-shadow: none;
+      background: rgba(22, 163, 74, 0.25); color: #0f6b32;
+      font-family: inherit;
+      font-size: 12px; font-weight: 700; line-height: 16px; white-space: nowrap; font-variant-numeric: tabular-nums;
+      cursor: pointer; box-sizing: border-box;
+      transition: transform .15s ease, filter .15s ease;
+    }
+    .xguru-vel-badge + [data-xguru-write-btn] { margin-left: 2px !important; }
+    .xguru-vel-badge.xguru-in-quoted { margin-left: auto; margin-right: 0; }
+    .xguru-vel-badge .xguru-vel-ic {
+      display: block; flex: none; width: 16px; height: 14px; overflow: visible;
+      transition: transform .18s cubic-bezier(.22,1,.36,1);
+    }
+    .xguru-vel-badge:hover { transform: translateY(-1px); filter: brightness(1.06); }
+    .xguru-vel-badge:hover .xguru-vel-ic { transform: scale(1.12) rotate(-4deg); }
+    .xguru-vel-badge.t-sprout {
+      color: #0f6b32; background: rgba(22, 163, 74, 0.25);
+    }
+    .xguru-vel-badge.t-surging {
+      color: #c2410c; background: rgba(234, 88, 12, 0.25);
+    }
+    .xguru-vel-badge.t-viral {
+      color: #b91c1c; background: rgba(220, 38, 38, 0.25);
+    }
+    .xguru-vel-badge.t-viral .xguru-vm-star,
+    .xguru-vel-badge.t-viral .xguru-vm-star2 {
+      transform-box: fill-box; transform-origin: center;
+      animation: xguru-vel-twinkle 1.6s ease-in-out infinite;
+    }
+    .xguru-vel-badge.t-surging .xguru-vm-bolt {
+      transform-box: fill-box; transform-origin: center;
+      animation: xguru-vel-twinkle 1.8s ease-in-out infinite;
+    }
+    .xguru-vel-badge.t-surging .xguru-vm-jet {
+      transform-box: fill-box; transform-origin: 85% 15%;
+      animation: xguru-vel-flicker 1.1s ease-in-out infinite;
+    }
+    .xguru-vel-badge.t-viral .xguru-vm-flame {
+      transform-box: fill-box; transform-origin: 50% 90%;
+      animation: xguru-vel-flicker 1.2s ease-in-out infinite;
+    }
+    @keyframes xguru-vel-twinkle {
+      0%, 100% { transform: scale(.9) rotate(0deg); opacity: .78; }
+      50% { transform: scale(1.16) rotate(10deg); opacity: 1; }
+    }
+    @keyframes xguru-vel-flicker {
+      0%, 100% { transform: scaleY(1) rotate(-2deg); }
+      50% { transform: scaleY(1.1) rotate(2deg); }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .xguru-vel-badge, .xguru-vel-badge * { animation: none !important; transition: none !important; }
+    }
+  `;
+
+  const VEL_POPOVER_CSS = `
+    :host { all: initial; }
+    .xguru-vp-wrap {
+      --bg: #ffffff; --fg: #0f1419; --mute: #536471; --line: #eff3f4; --soft: #f7f9f9;
+      --blue: #1d9bf0; --gold: #f5b301; --ok: #00ba7c;
+      font: 12.5px/1.4 -apple-system, BlinkMacSystemFont, "PingFang SC", "Segoe UI", Roboto, sans-serif;
+      color: var(--fg);
+    }
+    .xguru-vp-wrap.dark { --bg: #16181c; --fg: #e7e9ea; --mute: #8b98a5; --line: #2f3336; --soft: #202327; }
+    .xguru-vp-card {
+      width: 274px; padding: 12px; border-radius: 14px; box-sizing: border-box;
+      background: var(--bg); color: var(--fg);
+      border: 1px solid var(--line);
+      box-shadow: 0 12px 32px rgba(0,0,0,.20), 0 0 0 1px rgba(0,0,0,.04);
+      animation: vp-in .14s cubic-bezier(.2,.8,.2,1);
+    }
+    .xguru-vp-wrap.dark .xguru-vp-card { box-shadow: 0 14px 36px rgba(0,0,0,.55); }
+    @keyframes vp-in { from { opacity: 0; transform: translateY(-3px) scale(.98); } to { opacity: 1; transform: none; } }
+    .xguru-vp-head { display: flex; align-items: center; gap: 9px; margin-bottom: 10px; }
+    .xguru-vp-mascot {
+      width: 38px; height: 34px; border-radius: 10px; flex: none;
+      display: inline-flex; align-items: center; justify-content: center;
+      background: var(--soft); border: 0;
+    }
+    .xguru-vp-mascot .xguru-vel-ic { width: 30px; height: 27px; display: block; overflow: visible; }
+    .xguru-vp-card.t-sprout .xguru-vp-mascot { background: rgba(22, 163, 74, 0.25); }
+    .xguru-vp-card.t-surging .xguru-vp-mascot { background: rgba(234, 88, 12, 0.25); }
+    .xguru-vp-card.t-viral .xguru-vp-mascot { background: rgba(220, 38, 38, 0.25); }
+    .xguru-vp-main { flex: 1; min-width: 0; }
+    .xguru-vp-vel-row { display: flex; align-items: center; gap: 6px; }
+    .xguru-vp-vel { font-size: 18px; font-weight: 800; letter-spacing: -.3px; font-variant-numeric: tabular-nums; }
+    .xguru-vp-tier {
+      font-size: 10.5px; font-weight: 700; padding: 1px 7px; border-radius: 999px; border: 0;
+      background: var(--soft); color: var(--mute);
+    }
+    .xguru-vp-card.t-sprout .xguru-vp-tier { background: rgba(22, 163, 74, 0.25); color: #0f6b32; }
+    .xguru-vp-card.t-surging .xguru-vp-tier { background: rgba(234, 88, 12, 0.25); color: #c2410c; }
+    .xguru-vp-card.t-viral .xguru-vp-tier { background: rgba(220, 38, 38, 0.25); color: #b91c1c; }
+    .xguru-vp-mood { font-size: 11.5px; color: var(--mute); margin-top: 1px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .xguru-vp-score-card {
+      padding: 8px 9px; border-radius: 10px; background: var(--soft); border: 1px solid var(--line); margin-bottom: 9px;
+    }
+    .xguru-vp-score-top { display: flex; justify-content: space-between; align-items: center; font-size: 11.5px; margin-bottom: 5px; }
+    .xguru-vp-score-top span { color: var(--mute); font-weight: 600; }
+    .xguru-vp-score-top b { font-weight: 800; font-variant-numeric: tabular-nums; color: var(--fg); }
+    .xguru-vp-bar { height: 5px; border-radius: 999px; background: rgba(15, 20, 25, .07); overflow: hidden; }
+    .xguru-vp-wrap.dark .xguru-vp-bar { background: rgba(255, 255, 255, .1); }
+    .xguru-vp-bar i { display: block; height: 100%; border-radius: 999px; background: var(--blue); }
+    .xguru-vp-card.t-sprout .xguru-vp-bar i { background: linear-gradient(90deg, #34d399, #00ba7c); }
+    .xguru-vp-card.t-surging .xguru-vp-bar i { background: linear-gradient(90deg, #fbbf24, #f97316); }
+    .xguru-vp-card.t-viral .xguru-vp-bar i { background: linear-gradient(90deg, #fb923c, #f4212e); }
+    .xguru-vp-attr { margin-top: 6px; font-size: 11px; font-weight: 600; color: var(--blue); }
+    .xguru-vp-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 5px; margin-bottom: 10px; }
+    .xguru-vp-cell {
+      padding: 5px 6px; border-radius: 8px; background: var(--soft); border: 1px solid var(--line);
+      display: flex; flex-direction: column; gap: 1px; min-width: 0;
+    }
+    .xguru-vp-k { font-size: 10px; color: var(--mute); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .xguru-vp-v { font-size: 12px; font-weight: 700; font-variant-numeric: tabular-nums; color: var(--fg); }
+    .xguru-vp-foot {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      padding-top: 8px; border-top: 1px solid var(--line);
+    }
+    .xguru-vp-time-wrap {
+      position: relative; min-width: 0; max-width: 100%; display: inline-flex; align-items: center;
+    }
+    .xguru-vp-time {
+      font-size: 10.5px; color: var(--mute); min-width: 0; overflow: hidden; text-overflow: ellipsis;
+      white-space: nowrap; font-variant-numeric: tabular-nums;
+    }
+    .xguru-vp-time-wrap.is-rel { cursor: default; }
+    .xguru-vp-time-wrap.is-rel .xguru-vp-time {
+      border-bottom: 1px dashed rgba(83, 100, 113, .45); transition: color .12s ease, border-color .12s ease;
+    }
+    .xguru-vp-wrap.dark .xguru-vp-time-wrap.is-rel .xguru-vp-time { border-bottom-color: rgba(139, 152, 165, .45); }
+    .xguru-vp-time-wrap.is-rel:hover .xguru-vp-time { color: var(--fg); border-bottom-color: currentColor; }
+    .xguru-vp-time-wrap[data-tip]::after {
+      content: attr(data-tip); position: absolute; left: 0; bottom: calc(100% + 6px);
+      padding: 4px 8px; border-radius: 7px; background: #0f1419; color: #fff;
+      font-size: 10.5px; font-weight: 600; line-height: 1.3; white-space: nowrap;
+      font-variant-numeric: tabular-nums; box-shadow: 0 6px 16px rgba(0, 0, 0, .24);
+      opacity: 0; transform: translateY(3px); pointer-events: none; z-index: 4;
+      transition: opacity .12s ease, transform .12s ease;
+    }
+    .xguru-vp-wrap.dark .xguru-vp-time-wrap[data-tip]::after {
+      background: #2f3336; color: #e7e9ea; box-shadow: 0 8px 20px rgba(0, 0, 0, .48);
+    }
+    .xguru-vp-time-wrap[data-tip]:hover::after { opacity: 1; transform: translateY(0); }
+    .xguru-vp-btn {
+      flex: none; height: 26px; padding: 0 10px; border-radius: 999px; border: 0;
+      background: var(--blue); color: #fff; font: inherit; font-size: 11.5px; font-weight: 700;
+      cursor: pointer; white-space: nowrap; transition: background-color .15s ease, transform .1s ease;
+    }
+    .xguru-vp-btn:hover { background: #1a8cd8; }
+    .xguru-vp-btn:active { transform: scale(.96); }
+  `;
+
+  function ensureFeedVelStyle() {
+    if (!document || document.getElementById(FEED_VEL_STYLE_ID)) return;
+    const parent = document.head || document.documentElement;
+    if (!parent) return;
+    const st = document.createElement('style');
+    st.id = FEED_VEL_STYLE_ID;
+    st.textContent = FEED_VEL_CSS;
+    parent.appendChild(st);
+  }
+
+  const badgeMetaMap = new WeakMap();
+  let velPopoverHost = null;
+  let velPopoverShadow = null;
+  let velPopoverWrap = null;
+  let velActiveBadge = null;
+  let velActivePayload = null;
+  let velHideTimer = 0;
+
+  function ensureVelocityPopover() {
+    if (velPopoverWrap) return velPopoverWrap;
+    if (!document || !document.body) return null;
+    velPopoverHost = document.createElement('div');
+    velPopoverHost.id = 'xguru-vel-popover';
+    velPopoverHost.style.cssText = 'all:initial;position:fixed;left:0;top:0;z-index:2147483350;display:none;pointer-events:auto;';
+    velPopoverShadow = velPopoverHost.attachShadow({ mode: 'open' });
+    const st = document.createElement('style');
+    st.textContent = VEL_POPOVER_CSS;
+    velPopoverShadow.appendChild(st);
+    velPopoverWrap = document.createElement('div');
+    velPopoverWrap.className = 'xguru-vp-wrap';
+    velPopoverShadow.appendChild(velPopoverWrap);
+    velPopoverHost.addEventListener('mouseenter', () => {
+      clearTimeout(velHideTimer);
+    });
+    velPopoverHost.addEventListener('mouseleave', () => {
+      scheduleHideVelocityPopover(140);
+    });
+    velPopoverShadow.addEventListener('click', (ev) => {
+      const btn = ev.target && ev.target.closest && ev.target.closest('[data-act="vel-breakdown"]');
+      if (!btn || !velActivePayload) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      const payload = velActivePayload;
+      hideVelocityPopover(true);
+      const containerSrc = (!payload.target || !payload.target.isQuoted) && C && typeof C.extractTweetFromContainer === 'function'
+        ? C.extractTweetFromContainer(payload.target, acct)
+        : null;
+      let domQuotedText = '';
+      if (payload.target && payload.target.isQuoted && payload.target.tweetContainer && payload.target.tweetContainer.querySelector) {
+        const qtNode = payload.target.tweetContainer.querySelector('[data-testid="tweetText"]');
+        domQuotedText = qtNode ? String(qtNode.textContent || '').trim() : '';
+      }
+      const mergedSrc = Object.assign(
+        { sourceType: 'timeline' },
+        containerSrc || {},
+        payload.tweet || {},
+        {
+          id: (payload.tweet && payload.tweet.id) || (containerSrc && containerSrc.id) || (payload.target && payload.target.linkInfo && payload.target.linkInfo.id) || '',
+          text: (payload.tweet && payload.tweet.text) || (containerSrc && containerSrc.text) || domQuotedText || '',
+          translatedText: (payload.tweet && payload.tweet.translatedText) || (containerSrc && containerSrc.translatedText) || '',
+          translatedLang: (payload.tweet && payload.tweet.translatedLang) || (containerSrc && containerSrc.translatedLang) || '',
+          authorHandle: (payload.tweet && payload.tweet.authorHandle) || (containerSrc && containerSrc.authorHandle) || (payload.target && payload.target.linkInfo && payload.target.linkInfo.authorHandle) || '',
+          authorName: (payload.tweet && payload.tweet.authorName) || (containerSrc && containerSrc.authorName) || '',
+          sourceType: 'timeline',
+        }
+      );
+      openBreakdownForSource(mergedSrc, payload.insight);
+    });
+    document.body.appendChild(velPopoverHost);
+    return velPopoverWrap;
+  }
+
+  function hideVelocityPopover(immediate) {
+    clearTimeout(velHideTimer);
+    if (!velPopoverHost) return;
+    if (immediate) {
+      velPopoverHost.style.display = 'none';
+      velActiveBadge = null;
+      velActivePayload = null;
+    } else {
+      scheduleHideVelocityPopover(140);
+    }
+  }
+
+  function scheduleHideVelocityPopover(delayMs) {
+    clearTimeout(velHideTimer);
+    velHideTimer = setTimeout(() => {
+      if (velPopoverHost) velPopoverHost.style.display = 'none';
+      velActiveBadge = null;
+      velActivePayload = null;
+    }, Number.isFinite(delayMs) ? delayMs : 160);
+  }
+
+  function showVelocityPopover(badgeEl) {
+    if (!badgeEl || !badgeEl.isConnected || !V || typeof V.renderVelocityPopover !== 'function') return;
+    const payload = badgeMetaMap.get(badgeEl);
+    if (!payload) return;
+    clearTimeout(velHideTimer);
+    const wrap = ensureVelocityPopover();
+    if (!wrap || !velPopoverHost) return;
+    const lang = settings ? V.resolveLang(settings.lang) : 'zh';
+    const createdAt = Number((payload.insight && payload.insight.createdAt) || (payload.tweet && payload.tweet.createdAt)) || 0;
+    const liveInsight = createdAt > 0
+      ? Object.assign({}, payload.insight || {}, { ageMs: Math.max(0, Date.now() - createdAt) })
+      : payload.insight;
+    wrap.className = 'xguru-vp-wrap' + (isDark() ? ' dark' : '');
+    wrap.innerHTML = V.renderVelocityPopover(payload.tweet, liveInsight, lang, currentTz());
+    velActiveBadge = badgeEl;
+    velActivePayload = payload;
+    velPopoverHost.style.display = 'block';
+    velPopoverHost.style.visibility = 'hidden';
+    const rect = badgeEl.getBoundingClientRect();
+    const card = wrap.firstElementChild;
+    const cardW = (card && card.offsetWidth) || 274;
+    const cardH = (card && card.offsetHeight) || 220;
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    let left = Math.round(rect.left + rect.width / 2 - cardW / 2);
+    left = Math.max(8, Math.min(vw - cardW - 8, left));
+    let top = Math.round(rect.bottom + 8);
+    if (top + cardH > vh - 8 && rect.top - cardH - 8 >= 8) {
+      top = Math.round(rect.top - cardH - 8);
+    }
+    velPopoverHost.style.left = `${left}px`;
+    velPopoverHost.style.top = `${top}px`;
+    velPopoverHost.style.visibility = 'visible';
+  }
+
+  if (typeof document !== 'undefined') {
+    document.addEventListener('pointerdown', (ev) => {
+      if (!velPopoverHost || velPopoverHost.style.display === 'none') return;
+      const t = ev.target;
+      if (t === velPopoverHost || (t && t.closest && t.closest('[data-xguru-vel-badge]'))) return;
+      hideVelocityPopover(true);
+    }, true);
+  }
+
+  function resolveFeedMetricsForTarget(target, now) {
+    let tid = String((target && target.linkInfo && target.linkInfo.id) || '').trim();
+    let cached = tid ? feedMetricsCache.get(tid) : null;
+    if (!cached && target && target.isQuoted && target.parentTweetId) {
+      const pKey = String(target.parentTweetId);
+      const parentMetrics = feedMetricsCache.get(pKey);
+      const parentMeta = tweetMetaCache.get(pKey);
+      const quotedId = String((parentMetrics && parentMetrics.quotedStatusId) || (parentMeta && parentMeta.quotedStatusId) || '').trim();
+      if (quotedId) {
+        tid = quotedId;
+        cached = feedMetricsCache.get(quotedId) || null;
+      }
+    }
+    const dom = R && typeof R.extractDomTweetMetrics === 'function' ? R.extractDomTweetMetrics(target, now) : null;
+    if (cached && dom) {
+      return Object.assign({}, cached, {
+        views: Math.max(cached.views || 0, dom.views || 0),
+        likes: Math.max(cached.likes || 0, dom.likes || 0),
+        retweets: Math.max(cached.retweets || 0, dom.retweets || 0),
+        replies: Math.max(cached.replies || 0, dom.replies || 0),
+        bookmarks: Math.max(cached.bookmarks || 0, dom.bookmarks || 0),
+      });
+    }
+    if (cached) return cached;
+    if (dom) {
+      const containerSrc = (!target || !target.isQuoted) && C && typeof C.extractTweetFromContainer === 'function'
+        ? C.extractTweetFromContainer(target, acct)
+        : null;
+      return Object.assign({}, containerSrc || {}, dom);
+    }
+    return null;
+  }
+
+  function syncFeedVelocityBadges() {
+    if (!document || !document.documentElement) return;
+    document.documentElement.dataset.xguruTheme = isDark() ? 'dark' : 'light';
+    if (settings && settings.feedVelocityBadge === false) {
+      document.querySelectorAll('[data-xguru-vel-badge]').forEach((el) => el.remove());
+      hideVelocityPopover(true);
+    }
+  }
+
+  function findOwnVelocityBadge(target) {
+    if (!target) return null;
+    if (target.insertParent && target.insertParent.children) {
+      for (const ch of target.insertParent.children) {
+        if (ch && ch.getAttribute && ch.getAttribute('data-xguru-vel-badge') === '1') return ch;
+      }
+    }
+    if (target.headerRow && target.headerRow.querySelectorAll) {
+      for (const b of target.headerRow.querySelectorAll('[data-xguru-vel-badge]')) {
+        if (target.isQuoted) return b;
+        if (!(C && typeof C.isInsideQuotedCard === 'function' && C.isInsideQuotedCard(b, target.tweetContainer))) {
+          return b;
+        }
+      }
+    }
+    return null;
+  }
+
+  function injectFeedVelocityBadges(targets) {
+    if (!document || !document.body || !R || typeof R.buildVelocityInsight !== 'function') return;
+    if (settings && settings.feedVelocityBadge === false) {
+      document.querySelectorAll('[data-xguru-vel-badge]').forEach((el) => el.remove());
+      hideVelocityPopover(true);
+      return;
+    }
+    if (/^\/(i\/account_analytics|i\/jf\/|settings\/|messages)/.test(location.pathname)) return;
+    ensureFeedVelStyle();
+    document.documentElement.dataset.xguruTheme = isDark() ? 'dark' : 'light';
+    const lang = settings ? V.resolveLang(settings.lang) : 'zh';
+    const now = Date.now();
+    for (const target of targets || []) {
+      if (!target || !target.insertParent) continue;
+      const metrics = resolveFeedMetricsForTarget(target, now);
+      const existingBadge = findOwnVelocityBadge(target);
+      if (!metrics || !metrics.views || !metrics.createdAt) {
+        if (existingBadge) existingBadge.remove();
+        continue;
+      }
+      const insight = R.buildVelocityInsight(metrics, now, lang);
+      const velKey = `${insight.tier}|${insight.velocityLabel}|${lang}`;
+      let badge = existingBadge;
+      if (!badge) {
+        badge = document.createElement('button');
+        badge.type = 'button';
+        badge.setAttribute('data-xguru-vel-badge', '1');
+        badge.addEventListener('mouseenter', (ev) => {
+          if (target.isQuoted) ev.stopPropagation();
+          showVelocityPopover(badge);
+        });
+        badge.addEventListener('mouseleave', () => scheduleHideVelocityPopover(180));
+        badge.addEventListener('click', (ev) => {
+          ev.preventDefault();
+          ev.stopPropagation();
+          if (velActiveBadge === badge && velPopoverHost && velPopoverHost.style.display === 'block') {
+            hideVelocityPopover(true);
+          } else {
+            showVelocityPopover(badge);
+          }
+        });
+        const writeBtn = target.insertParent.querySelector('[data-xguru-write-btn]');
+        target.insertParent.insertBefore(badge, writeBtn || target.insertBefore || null);
+      }
+      badge.className = `xguru-vel-badge t-${insight.tier}`
+        + (target.insertMode === 'prependRight' ? ' xguru-in-right' : '')
+        + (target.isQuoted ? ' xguru-in-quoted' : '');
+      badge.setAttribute('aria-label', `${insight.velocityLabel} · ${insight.score}/100`);
+      if (badge.dataset.xguruVelKey !== velKey) {
+        badge.dataset.xguruVelKey = velKey;
+        badge.innerHTML = V.renderVelocityBadgeInner(insight);
+      }
+      badgeMetaMap.set(badge, { tweet: metrics, insight, target });
+      if (velActiveBadge === badge && velPopoverHost && velPopoverHost.style.display === 'block') {
+        velActivePayload = { tweet: metrics, insight, target };
+      }
+    }
+  }
+
+  /* ---------- 信息流推文旁「帮我写稿 / 帮我评价」小精灵入口 ---------- */
   const FEED_BTN_STYLE_ID = 'xguru-feed-btn-style';
   const FEED_BTN_CSS = `
     .xguru-feed-write-btn {
       position: relative; z-index: 1;
       margin-left: auto; margin-right: 6px; flex: 0 0 auto; align-self: center;
-      display: inline-flex; align-items: center; gap: 4px; height: 22px; padding: 0 8px 0 5px;
-      border-radius: 999px; border: 1px solid rgba(29,155,240,.24);
-      background: rgba(29,155,240,.09); color: #0f1419;
+      display: inline-flex; align-items: center; gap: 5px; height: 26px; padding: 0 5px;
+      border-radius: 999px; border: 0;
+      background: transparent; color: #536471;
       font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", sans-serif;
-      font-size: 11.5px; font-weight: 700; line-height: 1; white-space: nowrap;
+      font-size: 12px; font-weight: 700; line-height: 1; white-space: nowrap;
       cursor: pointer; box-sizing: border-box;
-      transition: background-color .15s ease, border-color .15s ease, color .15s ease, transform .1s ease;
+      transition: background-color .15s ease, color .15s ease, transform .1s ease;
     }
     .xguru-feed-write-btn.xguru-in-right { margin-left: auto; margin-right: 6px; }
-    .xguru-feed-write-btn:hover { background: rgba(29,155,240,.16); border-color: rgba(29,155,240,.45); color: #1d9bf0; }
+    .xguru-feed-write-btn.xguru-inline-reply { margin-left: auto; margin-right: 8px; height: 32px; padding: 0 8px; font-size: 13px; }
+    .xguru-feed-write-btn:hover { background: rgba(29,155,240,.10); color: #1d9bf0; }
     .xguru-feed-write-btn:active { transform: scale(.96); }
-    .xguru-feed-mascot { display: block; flex: none; }
+    .xguru-feed-mascot { display: block; flex: none; width: 22px; height: 20px; }
     html[data-xguru-theme="dark"] .xguru-feed-write-btn {
-      background: rgba(29,155,240,.14); border-color: rgba(29,155,240,.34); color: #e7e9ea;
+      background: transparent; border: 0; color: #8b98a5;
     }
     html[data-xguru-theme="dark"] .xguru-feed-write-btn:hover {
-      background: rgba(29,155,240,.24); border-color: rgba(29,155,240,.55); color: #5bc0ff;
+      background: rgba(29,155,240,.14); color: #5bc0ff;
     }
   `;
+
+  function feedBtnCopy(isReply) {
+    return isReply
+      ? {
+          mode: 'reply',
+          lbl: V.L('帮我评价', 'Reply'),
+          aria: V.L('用蓝V小精灵帮我评价', 'Reply with XGuru Copilot'),
+        }
+      : {
+          mode: 'post',
+          lbl: V.L('帮我写稿', 'Draft'),
+          aria: V.L('用蓝V小精灵帮我写稿', 'Draft with XGuru Copilot'),
+        };
+  }
 
   function ensureFeedBtnStyle() {
     if (!document || document.getElementById(FEED_BTN_STYLE_ID)) return;
@@ -3038,60 +6462,164 @@
     parent.appendChild(st);
   }
 
+  function applyFeedBtnCopy(btn, isReply) {
+    const copy = feedBtnCopy(isReply);
+    if (btn.dataset.xguruMode !== copy.mode) btn.dataset.xguruMode = copy.mode;
+    const span = btn.querySelector('span');
+    if (span && span.textContent !== copy.lbl) span.textContent = copy.lbl;
+    if (btn.getAttribute('aria-label') !== copy.aria) btn.setAttribute('aria-label', copy.aria);
+  }
+
   function syncFeedWriteButtons() {
     if (!document || !document.documentElement) return;
     document.documentElement.dataset.xguruTheme = isDark() ? 'dark' : 'light';
+    if (settings && settings.copilotFeedBtn === false) {
+      document.querySelectorAll('[data-xguru-write-btn]').forEach((btn) => btn.remove());
+      return;
+    }
     if (settings) V.setLang(V.resolveLang(settings.lang));
-    const lbl = V.L('帮我写稿', 'Draft');
-    const aria = V.L('用蓝V小精灵帮我写稿', 'Draft with XGuru Copilot');
     document.querySelectorAll('[data-xguru-write-btn]').forEach((btn) => {
-      const span = btn.querySelector('span');
-      if (span && span.textContent !== lbl) span.textContent = lbl;
-      if (btn.getAttribute('aria-label') !== aria) btn.setAttribute('aria-label', aria);
+      applyFeedBtnCopy(btn, btn.dataset.xguruMode === 'reply');
     });
   }
 
-  function injectTweetWriteButtons() {
+  function injectTweetWriteButtons(preTargets, preGetStyle) {
     if (!document || !document.body || !C || typeof C.findFeedTweetTargets !== 'function') return;
+    if (settings && settings.copilotFeedBtn === false) {
+      document.querySelectorAll('[data-xguru-write-btn]').forEach((btn) => btn.remove());
+      return;
+    }
     if (/^\/(i\/account_analytics|i\/jf\/|settings\/|messages)/.test(location.pathname)) return;
     ensureFeedBtnStyle();
     document.documentElement.dataset.xguruTheme = isDark() ? 'dark' : 'light';
     if (settings) V.setLang(V.resolveLang(settings.lang));
-    const lbl = V.L('帮我写稿', 'Draft');
-    const aria = V.L('用蓝V小精灵帮我写稿', 'Draft with XGuru Copilot');
-    const getStyle = typeof window.getComputedStyle === 'function' ? window.getComputedStyle : null;
-    const targets = C.findFeedTweetTargets(document, getStyle);
+    const getStyle = preGetStyle || (typeof window.getComputedStyle === 'function' ? window.getComputedStyle : null);
+    const targets = preTargets || C.findFeedTweetTargets(document, getStyle, { pathname: location.pathname });
     for (const target of targets) {
-      if (target.headerRow && target.headerRow.querySelector('[data-xguru-write-btn]')) continue;
-      if (target.tweetContainer && target.tweetContainer.querySelector('[data-xguru-write-btn]')) continue;
+      const existingBtn = (target.headerRow && target.headerRow.querySelector('[data-xguru-write-btn]'))
+        || (target.tweetContainer && target.tweetContainer.querySelector('[data-xguru-write-btn]'));
+      if (existingBtn) {
+        applyFeedBtnCopy(existingBtn, Boolean(target.isReply));
+        continue;
+      }
+      const copy = feedBtnCopy(Boolean(target.isReply));
       const btn = document.createElement('button');
       btn.type = 'button';
       btn.className = 'xguru-feed-write-btn' + (target.insertMode === 'prependRight' ? ' xguru-in-right' : '');
       btn.setAttribute('data-xguru-write-btn', '1');
-      btn.setAttribute('aria-label', aria);
-      btn.innerHTML = `${V.MASCOT_MINI_SVG || ''}<span>${V.esc(lbl)}</span>`;
+      btn.dataset.xguruMode = copy.mode;
+      btn.setAttribute('aria-label', copy.aria);
+      btn.innerHTML = `${V.MASCOT_MINI_SVG || ''}<span>${V.esc(copy.lbl)}</span>`;
       btn.addEventListener('click', (ev) => {
         ev.preventDefault();
         ev.stopPropagation();
         const src = C.extractTweetFromContainer(target, acct);
-        if (src) openCopilotForSource(src, settings && settings.copilotTemplate);
+        if (!src) return;
+        const isReply = btn.dataset.xguruMode === 'reply';
+        if (isReply) {
+          src.isReply = true;
+          if (typeof C.extractThreadContextFromTargets === 'function') {
+            src.threadContext = C.extractThreadContextFromTargets(target, targets, acct, { pathname: location.pathname });
+          }
+        }
+        const tpl = isReply
+          ? (settings && settings.copilotReplyTemplate)
+          : (settings && settings.copilotTemplate);
+        openCopilotForSource(src, tpl, {
+          mode: isReply ? 'reply' : 'post',
+          replyTargetEl: target.tweetContainer,
+        });
       });
       target.insertParent.insertBefore(btn, target.insertBefore || null);
+    }
+    injectInlineReplyButtons(targets, getStyle);
+  }
+
+  function injectInlineReplyButtons(feedTargets, getStyle) {
+    if (!document || !document.body || !C || typeof C.findInlineReplyComposerTargets !== 'function') return;
+    const inlineTargets = C.findInlineReplyComposerTargets(document, getStyle, { pathname: location.pathname });
+    for (const it of inlineTargets) {
+      const existing = it.composerContainer.querySelector('[data-xguru-inline-reply-btn]');
+      if (existing) {
+        applyFeedBtnCopy(existing, true);
+        if (existing.parentElement !== it.insertParent || existing.nextSibling !== it.insertBefore) {
+          it.insertParent.insertBefore(existing, it.insertBefore || null);
+        }
+        continue;
+      }
+      const copy = feedBtnCopy(true);
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'xguru-feed-write-btn xguru-inline-reply';
+      btn.setAttribute('data-xguru-write-btn', '1');
+      btn.setAttribute('data-xguru-inline-reply-btn', '1');
+      btn.dataset.xguruMode = copy.mode;
+      btn.setAttribute('aria-label', copy.aria);
+      btn.innerHTML = `${V.MASCOT_MINI_SVG || ''}<span>${V.esc(copy.lbl)}</span>`;
+      btn.addEventListener('click', (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        const latestTargets = (typeof C.findFeedTweetTargets === 'function')
+          ? C.findFeedTweetTargets(document, getStyle, { pathname: location.pathname })
+          : feedTargets;
+        const focal = (latestTargets || []).find((t) => t.linkInfo && t.linkInfo.id === it.detailId) || null;
+        const src = (focal && C.extractTweetFromContainer(focal, acct)) || {
+          id: it.detailId,
+          url: `https://x.com/${it.detailAuthor}/status/${it.detailId}`,
+          authorHandle: it.detailAuthor,
+          authorName: it.detailAuthor,
+          text: '',
+          sourceType: 'timeline',
+          isReply: true,
+          replyToHandles: [],
+        };
+        src.isReply = true;
+        if (focal && typeof C.extractThreadContextFromTargets === 'function') {
+          src.threadContext = C.extractThreadContextFromTargets(focal, latestTargets, acct, { pathname: location.pathname });
+        }
+        openCopilotForSource(src, settings && settings.copilotReplyTemplate, {
+          mode: 'reply',
+          replyTargetEl: focal ? focal.tweetContainer : null,
+          inlineComposerEl: it.composerContainer,
+        });
+      });
+      it.insertParent.insertBefore(btn, it.insertBefore || null);
     }
   }
 
   let timelineScanRaf = 0;
   let timelineObserver = null;
+  function injectFeedDecorations() {
+    if (!document || !document.body || !C || typeof C.findFeedTweetTargets !== 'function') return;
+    const needWrite = !(settings && settings.copilotFeedBtn === false);
+    const needVel = !(settings && settings.feedVelocityBadge === false);
+    if (!needWrite) document.querySelectorAll('[data-xguru-write-btn]').forEach((btn) => btn.remove());
+    if (!needVel) {
+      document.querySelectorAll('[data-xguru-vel-badge]').forEach((el) => el.remove());
+      hideVelocityPopover(true);
+    }
+    if (!needWrite && !needVel) return;
+    if (/^\/(i\/account_analytics|i\/jf\/|settings\/|messages)/.test(location.pathname)) return;
+    const getStyle = typeof window.getComputedStyle === 'function' ? window.getComputedStyle : null;
+    const targets = C.findFeedTweetTargets(document, getStyle, { pathname: location.pathname });
+    if (needVel) {
+      const quotedTargets = typeof C.findQuotedTweetTargets === 'function'
+        ? C.findQuotedTweetTargets(document, getStyle, targets)
+        : [];
+      injectFeedVelocityBadges(quotedTargets.length ? targets.concat(quotedTargets) : targets);
+    }
+    if (needWrite) injectTweetWriteButtons(targets, getStyle);
+  }
   function scheduleTimelineScan() {
     if (timelineScanRaf) return;
     timelineScanRaf = requestAnimationFrame(() => {
       timelineScanRaf = 0;
-      injectTweetWriteButtons();
+      injectFeedDecorations();
     });
   }
   function startTimelineObserver() {
     if (timelineObserver || !document.documentElement) return;
-    injectTweetWriteButtons();
+    injectFeedDecorations();
     timelineObserver = new MutationObserver(() => {
       scheduleTimelineScan();
     });

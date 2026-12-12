@@ -61,6 +61,7 @@
     const keys = [
       'tab', 'range', 'sortBy', 'autoSync', 'syncIntervalMin',
       'embedSidebar', 'lang', 'impressionTarget', 'followerTarget', 'collapsed', 'lastDark',
+      'copilotAutoPeek', 'copilotFeedBtn',
     ];
     const out = {};
     for (const k of keys) {

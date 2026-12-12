@@ -10,6 +10,9 @@
   const R = (root.XP && root.XP.radar) || (typeof require === 'function' ? require('../core/radar.js') : null);
   const B = (root.XP && root.XP.benchmarks) || (typeof require === 'function' ? require('../core/benchmarks.js') : null);
   const C = (root.XP && root.XP.copilot) || (typeof require === 'function' ? require('../core/copilot.js') : null);
+  const RG = (root.XP && root.XP.replyGuard) || (typeof require === 'function' ? require('../core/reply-guard.js') : null);
+  const AB = (root.XP && root.XP.aiBrain) || (typeof require === 'function' ? require('../core/ai-brain.js') : null);
+  const TZ = (root.XP && root.XP.tz) || (typeof require === 'function' ? require('../core/tz.js') : null);
 
   /* ---------- 语言 ---------- */
 
@@ -85,20 +88,59 @@
     return x == null ? '—' : `${Math.round(x * 100)}%`;
   }
 
-  function fmtTimeHM(ms, now) {
+  let CUR_TZ = 'Asia/Shanghai';
+  function resolveTimezone(setting, lang) {
+    const resolvedLang = lang || LANG;
+    if (TZ && typeof TZ.resolveTimezone === 'function') {
+      return TZ.resolveTimezone(setting, { lang: resolvedLang });
+    }
+    return resolvedLang === 'en' ? 'America/New_York' : 'Asia/Shanghai';
+  }
+  function setTimezone(tz) {
+    CUR_TZ = (tz && TZ && typeof TZ.isValidTimezone === 'function' && TZ.isValidTimezone(tz)) ? tz : resolveTimezone('auto', LANG);
+  }
+  function getTimezone() {
+    return CUR_TZ;
+  }
+
+  function fmtTimeHM(ms, now, tz) {
     if (!ms || !Number.isFinite(ms)) return '—';
-    const d = new Date(ms);
-    const hm = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+    const zone = tz || CUR_TZ;
+    const hm = TZ && typeof TZ.fmtHM === 'function'
+      ? TZ.fmtHM(ms, zone)
+      : (() => {
+        const d = new Date(ms);
+        return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+      })();
     if (!now || !Number.isFinite(now)) return hm;
-    const dayStr = todayStr(ms);
-    const curStr = todayStr(now);
+    const dayStr = todayStr(ms, zone);
+    const curStr = todayStr(now, zone);
     if (dayStr === curStr) return hm;
     if (E.diffDays(dayStr, curStr) === 1) return L(`昨天 ${hm}`, `yesterday ${hm}`);
     return `${fmtDay(dayStr)} ${hm}`;
   }
 
-  function fmtHour(ms) {
+  function fmtMuteUntil(ms, now, tz) {
+    if (!ms || !Number.isFinite(ms)) return '';
+    const zone = tz || CUR_TZ;
+    const hm = TZ && typeof TZ.fmtHM === 'function'
+      ? TZ.fmtHM(ms, zone)
+      : (() => {
+        const d = new Date(ms);
+        return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+      })();
+    if (!now || !Number.isFinite(now)) return hm;
+    const dayStr = todayStr(ms, zone);
+    const curStr = todayStr(now, zone);
+    if (dayStr === curStr) return L(`今天 ${hm}`, `today ${hm}`);
+    if (E.diffDays(curStr, dayStr) === 1) return L(`明天 ${hm}`, `tomorrow ${hm}`);
+    return `${fmtDay(dayStr)} ${hm}`;
+  }
+
+  function fmtHour(ms, tz) {
     if (!ms || !Number.isFinite(ms)) return '—';
+    const zone = tz || CUR_TZ;
+    if (TZ && typeof TZ.fmtHour === 'function') return TZ.fmtHour(ms, zone);
     const d = new Date(ms);
     return `${String(d.getHours()).padStart(2, '0')}:00`;
   }
@@ -107,14 +149,17 @@
     return String(s == null ? '' : s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   }
 
-  function todayStr(now) {
+  function todayStr(now, tz) {
+    const zone = tz || CUR_TZ;
+    if (TZ && typeof TZ.dayKey === 'function') return TZ.dayKey(now, zone);
     const d = new Date(now);
     return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
   }
 
-  function mapExposureItem(acctHandle, entry) {
+  function mapExposureItem(acctHandle, entry, tz) {
     const p = entry.post || {};
     const chars = [...String(p.text || '')];
+    const zone = tz || CUR_TZ;
     return {
       id: p.id,
       kind: p.kind || 'post',
@@ -126,7 +171,7 @@
       bookmarks: Number(p.bookmarks) || 0,
       media: p.media || 'none',
       createdAt: p.createdAt,
-      createdDay: Number.isFinite(p.createdAt) ? E.addDays(new Date(p.createdAt).toISOString().slice(0, 10), 0) : null,
+      createdDay: Number.isFinite(p.createdAt) ? todayStr(p.createdAt, zone) : null,
       isNewToday: !!entry.isNewToday,
       isOlder: !!entry.isOlder,
     };
@@ -136,7 +181,9 @@
 
   function buildModel(acct, settings, now) {
     setLang(resolveLang(settings && settings.lang));
-    const m = { handle: acct.handle, now, settings };
+    const tz = resolveTimezone(settings && settings.timezone, LANG);
+    setTimezone(tz);
+    const m = { handle: acct.handle, now, settings, tz };
     const daily = acct.daily || {};
     const hasOverview = Object.keys(daily).length > 0;
     const ocr = acct.ocr;
@@ -186,7 +233,7 @@
     if (status === 'enrolled') {
       const e = ocr ? E.earnings(daily, ocr) : { total: null, last: null, next: null, calib: { samples: [], rpm: null }, nextEst: null, accrual: null };
       m.earnings = e;
-      m.daysToNext = e.next ? E.diffDays(todayStr(now), e.next) : null;
+      m.daysToNext = e.next ? E.diffDays(todayStr(now, tz), e.next) : null;
     }
 
     // 爆款榜
@@ -200,6 +247,8 @@
       kind: p.kind,
       url: `https://x.com/${encodeURIComponent(acct.handle)}/status/${p.id}`,
       text: [...p.text].slice(0, 40).join('') + ([...p.text].length > 40 ? '…' : ''),
+      fullText: p.text,
+      title: p.title || '',
       impressions: p.impressions,
       rate: E.rate(p),
       likes: p.likes,
@@ -207,7 +256,25 @@
       media: p.media,
       createdAt: p.createdAt,
     }));
-    m.insights = E.insights(tp.top, tp.pool, posts, settings.range, now, LANG);
+    m.insights = E.insights(tp.top, tp.pool, posts, settings.range, now, LANG, tz);
+    m.topFormulaKey = C && typeof C.topFormulaSliceKey === 'function'
+      ? C.topFormulaSliceKey({ kind: settings.tab, rangeDays: settings.range, sortBy: settings.sortBy, lang: LANG })
+      : `${settings.tab || 'post'}:${Number(settings.range) === 7 ? 7 : 30}:${settings.sortBy || 'impressions'}:${LANG}`;
+    m.topFormulaSig = C && typeof C.topPostsSignature === 'function'
+      ? C.topPostsSignature(tp.top)
+      : tp.top.slice(0, 5).map((p) => String((p && p.id) || '')).filter(Boolean).join(',');
+    const storedFormula = acct.topFormula && typeof acct.topFormula === 'object' ? acct.topFormula[m.topFormulaKey] : null;
+    m.aiFormula = (storedFormula && Array.isArray(storedFormula.bullets) && storedFormula.bullets.length)
+      ? {
+        v: Number(storedFormula.v) || 1,
+        bullets: storedFormula.bullets.slice(0, 3),
+        topics: Array.isArray(storedFormula.topics) ? storedFormula.topics.map((t) => String(t || '').trim()).filter(Boolean).slice(0, 3) : [],
+        text: String(storedFormula.text || storedFormula.bullets.join('\n')),
+        updatedAt: Number(storedFormula.updatedAt) || 0,
+        provider: String(storedFormula.provider || 'x-grok'),
+        topSig: String(storedFormula.topSig || ''),
+      }
+      : null;
     m.lang = LANG;
     m.replyShare = E.replyShare(posts, settings.range, now);
     m.avatar = acct.avatar || null;
@@ -234,29 +301,52 @@
       })
       : [];
     m.sincePayout = sincePayout(daily, acct.recent || {}, m.payouts[0], m.dataTo);
-    m.today = buildToday(daily, acct.recent || {}, m.sincePayout);
-    const rawH = (m.today && acct.recentHourly && acct.recentHourly[m.today.date]) || [];
+    const live = typeof E.aggregateTodayLive === 'function'
+      ? E.aggregateTodayLive(acct, daily, now, tz)
+      : { today: buildToday(daily, acct.recent || {}, m.sincePayout), todayHourly: [], todayTrace: [] };
+    const rawH = live.todayHourly || [];
     m.todayHourly = rawH.map((pt, i) => ({
       ts: pt.ts,
       imp: Math.max(0, Number(pt.imp) || 0),
       prevImp: i > 0 ? Math.max(0, Number(rawH[i - 1].imp) || 0) : null,
     }));
-    const rawTrace = (m.today && acct.todayTrace && Array.isArray(acct.todayTrace[m.today.date])) ? acct.todayTrace[m.today.date] : [];
-    m.todayTrace = rawTrace
+    m.todayTrace = (live.todayTrace || [])
       .filter((pt) => pt && Number.isFinite(pt.ts))
       .map((pt) => ({ ts: pt.ts, total: Math.max(0, Number(pt.total) || 0) }))
       .sort((a, b) => a.ts - b.ts);
-    const expToday = E.todayPostBreakdown(posts, acct.postSnaps || {}, m.today ? m.today.date : null, now);
-    const exp7 = E.rangePostBreakdown(posts, acct.postSnaps || {}, 7, now);
+    const expToday = E.todayPostBreakdown(posts, acct.postSnaps || {}, live.today ? live.today.date : null, now, tz);
+    const exp7 = E.rangePostBreakdown(posts, acct.postSnaps || {}, 7, now, tz);
+    if (live.today) {
+      let total = Math.max(0, Number(live.today.total) || 0);
+      if (live.today.isColdSplitStart && expToday.trackedSum > total) {
+        total = expToday.trackedSum;
+      }
+      const share = resolveRefShare(daily, m.sincePayout);
+      const estVerified = share != null && share > 0 ? Math.round(total * share) : null;
+      const prevTotal = live.today.prevTotal != null ? Math.max(0, Number(live.today.prevTotal) || 0) : null;
+      const changePct = prevTotal != null && prevTotal > 0 ? (total - prevTotal) / prevTotal : null;
+      m.today = {
+        date: live.today.date,
+        total,
+        share,
+        estVerified,
+        prevDate: live.today.prevDate,
+        prevTotal,
+        changePct,
+      };
+    } else {
+      m.today = null;
+    }
     m.exposure = {
-      today: Object.assign({}, expToday, { items: expToday.items.map((x) => mapExposureItem(acct.handle, x)) }),
+      today: Object.assign({}, expToday, { items: expToday.items.map((x) => mapExposureItem(acct.handle, x, tz)) }),
       range7: {
         days: 7,
-        published: Object.assign({}, exp7.published, { items: exp7.published.items.map((x) => mapExposureItem(acct.handle, x)) }),
-        delta: Object.assign({}, exp7.delta, { items: exp7.delta.items.map((x) => mapExposureItem(acct.handle, x)) }),
+        published: Object.assign({}, exp7.published, { items: exp7.published.items.map((x) => mapExposureItem(acct.handle, x, tz)) }),
+        delta: Object.assign({}, exp7.delta, { items: exp7.delta.items.map((x) => mapExposureItem(acct.handle, x, tz)) }),
       },
     };
     m.pill = pillText(m);
+    m.grokQuota = acct.grokQuota && typeof acct.grokQuota === 'object' ? acct.grokQuota : null;
     m.rateLimitUntil = Number(acct.rateLimitUntil) || 0;
     m.radar = acct.radar && typeof acct.radar === 'object'
       ? {
@@ -274,17 +364,20 @@
       }
       : { list: [], candidates: [], updatedAt: 0, lastAutoSyncAt: 0 };
     m.dna = C ? C.extractDna(posts, now) : { samples: [], avgLen: 120 };
+    m.voicePerf = C && typeof C.summarizeVoicePerformance === 'function' ? C.summarizeVoicePerformance(acct) : {};
     m.adoptedCount = acct.copilot && Array.isArray(acct.copilot.adopted) ? acct.copilot.adopted.length : 0;
+    m.copilotMutedUntil = (acct.copilot && Number(acct.copilot.mutedUntil)) || 0;
+    m.copilotIsMuted = m.copilotMutedUntil > now;
+    const rgState = RG && typeof RG.ensureReplyGuardState === 'function'
+      ? RG.ensureReplyGuardState(acct)
+      : (acct.replyGuard && typeof acct.replyGuard === 'object' ? acct.replyGuard : { blacklist: [], repliedIds: [], skippedIds: [], mutedUntil: 0 });
+    m.replyGuardBlacklist = Array.isArray(rgState.blacklist) ? rgState.blacklist.slice() : [];
+    m.replyGuardMutedUntil = Number(rgState.mutedUntil) || 0;
+    m.replyGuardIsMuted = m.replyGuardMutedUntil > now;
     return m;
   }
 
-  /** 今日实时总曝光（来自 X hourly_backfill）及按近期蓝V占比估算的今日蓝V曝光 */
-  function buildToday(daily, recent, since) {
-    if (!recent || typeof recent !== 'object') return null;
-    const days = Object.keys(recent).filter((d) => recent[d] != null).sort();
-    if (!days.length) return null;
-    const date = days[days.length - 1];
-    const total = Number(recent[date]) || 0;
+  function resolveRefShare(daily, since) {
     let share = since && since.share != null ? since.share : null;
     if (share == null) {
       const end = E.lastDay(daily);
@@ -296,6 +389,17 @@
         if (tot.sum > 0) share = ver.sum / tot.sum;
       }
     }
+    return share;
+  }
+
+  /** 今日实时总曝光（来自 X hourly_backfill）及按近期蓝V占比估算的今日蓝V曝光 */
+  function buildToday(daily, recent, since) {
+    if (!recent || typeof recent !== 'object') return null;
+    const days = Object.keys(recent).filter((d) => recent[d] != null).sort();
+    if (!days.length) return null;
+    const date = days[days.length - 1];
+    const total = Number(recent[date]) || 0;
+    const share = resolveRefShare(daily, since);
     const estVerified = share != null && share > 0 ? Math.round(total * share) : null;
     const prevDate = E.addDays(date, -1);
     const prevTotal = daily && daily[prevDate]
@@ -782,7 +886,7 @@
     return out.join('');
   }
 
-  function renderTop(m) {
+  function renderTop(m, ui) {
     const s = m.settings;
     const TAB_ICONS = {
       // 短帖：对话气泡
@@ -816,7 +920,50 @@
         <span class="meta"><span class="pbar"><i style="width:${Math.max(3, Math.round((p.impressions / topImp) * 100))}%"></i></span><b>${fmtCount(p.impressions)}</b>
         <span class="mm">${L('互动', 'Eng.')} ${(p.rate * 100).toFixed(1)}%${p.bookmarks ? ` · ${L('藏', 'Saves')} ${fmtCount(p.bookmarks)}` : ''}${p.media === 'video' ? ' · ▶' : p.media === 'image' ? ` · ${L('图', 'Img')}` : ''}</span></span></span>
       </a>`).join('');
-    const ins = m.insights.length ? `<div class="insight"><div class="ins-h">${L('爆款公式解读', 'What your top posts share')}</div><div class="ins-b">${m.insights.map(esc).join(' · ')}</div></div>` : '';
+    const isBusy = Boolean(ui && ui.formulaBusyKey && ui.formulaBusyKey === m.topFormulaKey);
+    const hasErr = Boolean(ui && ui.formulaError && ui.formulaErrorKey === m.topFormulaKey);
+    const ai = m.aiFormula;
+    const providerLabel = (p) => (p === 'xguru-pro' ? L('Pro 云端', 'Pro Cloud') : (p === 'openai-compatible' ? L('自定义 API', 'Custom API') : 'Grok'));
+    const refreshTip = ai && ai.updatedAt
+      ? L(`用 AI 重新提炼（${providerLabel(ai.provider)} · ${fmtAgo(ai.updatedAt, m.now)}更新）`, `Re-analyze with AI (${providerLabel(ai.provider)} · ${fmtAgo(ai.updatedAt, m.now)})`)
+      : L('用 AI 提炼爆款公式', 'Analyze viral formula with AI');
+    const showInsight = m.top.length >= 3 && (ai || m.insights.length || isBusy);
+    let insBodyHtml = '';
+    if (ai && ai.bullets && ai.bullets.length) {
+      const topicsHtml = (ai.topics && ai.topics.length)
+        ? `<div class="ins-topics">
+            <div class="ins-topics-h">
+              <span class="ins-topics-lbl">${ICONS.sparkle}<span>${L('近期建议选题', 'Next topic ideas')}</span></span>
+              <span class="ins-topics-tip">${L('一键填入去写稿', '1-click to draft')}</span>
+            </div>
+            <div class="ins-topic-list">
+              ${ai.topics.map((tp, idx) => `<button type="button" class="ins-topic-btn" data-act="formula-topic-draft" data-idx="${idx}"><span class="ins-topic-txt">${esc(tp)}</span><span class="ins-topic-go">${L('去写稿', 'Draft')}</span></button>`).join('')}
+            </div>
+          </div>`
+        : '';
+      insBodyHtml = `<ul class="ins-list">${ai.bullets.map((b) => `<li>${esc(b)}</li>`).join('')}</ul>`
+        + topicsHtml
+        + (m.insights.length ? `<div class="ins-facts">${m.insights.map(esc).join(' · ')}</div>` : '');
+    } else if (m.insights.length) {
+      insBodyHtml = m.insights.map(esc).join(' · ');
+    }
+    const loadingStrip = isBusy
+      ? `<div class="ins-loading"><span class="cp-spin" aria-hidden="true"></span><span>${L('博士小精灵正在提炼爆款公式…', 'Scholar Spirit is distilling your formula…')}</span></div>`
+      : '';
+    const errStrip = hasErr ? `<div class="ins-err">${esc(ui.formulaError)}</div>` : '';
+    const ins = showInsight
+      ? `<div class="insight${isBusy ? ' is-loading' : ''}">
+          <div class="ins-h">
+            <span class="ins-h-left">
+              ${SCHOLAR_MASCOT_SVG}
+              <span class="ins-title">${L('爆款公式解读', 'What your top posts share')}</span>
+              ${ai ? `<span class="ins-ai-tag">${esc(providerLabel(ai.provider))}</span>` : ''}
+            </span>
+            <button type="button" class="ins-refresh${isBusy ? ' spinning' : ''}" data-act="refresh-formula" title="${esc(refreshTip)}" aria-label="${esc(refreshTip)}"${isBusy ? ' disabled' : ''}>${ICONS.sync}</button>
+          </div>
+          <div class="ins-b">${insBodyHtml}${loadingStrip}${errStrip}</div>
+        </div>`
+      : '';
     const rep = m.replyShare >= 0.15 ? `<div class="hint">${L(`最近 ${s.range} 天 ${fmtPct(m.replyShare)} 的曝光来自回复，回复不计入奖励。`, `${fmtPct(m.replyShare)} of views in the last ${s.range} days came from replies, which don't count toward rewards.`)}</div>` : '';
     return head + ins + items + rep;
   }
@@ -824,22 +971,37 @@
   const ICONS = {
     share: '<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 15V3.5M7.5 8 12 3.5 16.5 8"/><path d="M5 12.5v6a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-6"/></svg>',
     sync: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></svg>',
+    crown: '<svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 18h18l-1.5-10-4.5 4-3-6-3 6-4.5-4L3 18Z"/><path d="M5 21h14"/></svg>',
     settings: '<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg>',
     collapse: '<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M5 12h14"/></svg>',
     back: '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 18l-6-6 6-6"/></svg>',
     log: '<svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><path d="M14 2v6h6"/><path d="M12 18v-5"/><path d="M9.5 15.5 12 18l2.5-2.5"/></svg>',
     tabMe: '<svg class="tab-ic" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 13.5h11"/><path d="M4.2 11V8.2M8 11V4.5M11.8 11V6.5"/></svg>',
+    tabGeneral: '<svg class="tab-ic" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.5 4.5h11M2.5 11.5h11"/><circle cx="5.5" cy="4.5" r="1.6" fill="var(--bg)"/><circle cx="10.5" cy="11.5" r="1.6" fill="var(--bg)"/></svg>',
     tabRadar: '<svg class="tab-ic" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.15" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3q1 4 4 6.5t3 5.5a1 1 0 0 1-14 0 5 5 0 0 1 1-3 1 1 0 0 0 5 0c0-2-1.5-3-1.5-5q0-2 2.5-4"/></svg>',
     tabBench: '<svg class="tab-ic" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.55" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="5.6"/><circle cx="8" cy="8" r="2.9"/><circle cx="8" cy="8" r=".9" fill="currentColor" stroke="none"/></svg>',
     sparkle: '<svg viewBox="0 0 16 16" width="12" height="12" fill="currentColor" aria-hidden="true"><path d="M8 1.2 9.6 6.4 14.8 8 9.6 9.6 8 14.8 6.4 9.6 1.2 8 6.4 6.4Z"/></svg>',
     plus: '<svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" aria-hidden="true"><path d="M8 3v10M3 8h10"/></svg>',
     trash: '<svg viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 4.5h10M6 4.5V3h4v1.5M5 4.5l.5 8.5h5L11 4.5"/></svg>',
     xLogo: '<svg viewBox="0 0 24 24" width="12" height="12" fill="currentColor" aria-hidden="true"><path d="M18.24 2.25h3.31l-7.23 8.26 8.5 11.24h-6.66l-5.21-6.82-5.97 6.82H1.68l7.73-8.84L1.25 2.25h6.83l4.71 6.23zm-1.16 17.52h1.83L7.08 4.13H5.12z"/></svg>',
+    bellOff: '<svg class="cp-bell-ic" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="1.95" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><g class="cp-bell-body"><path d="M8.7 3A6 6 0 0 1 18 8a21.3 21.3 0 0 0 .6 5"/><path d="M17 17H4a1 1 0 0 1-.8-1.6A5.4 5.4 0 0 0 6 11V8c0-.7.1-1.4.4-2"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></g><path class="cp-bell-slash" d="M3 3l18 18"/></svg>',
+    replyGuard: '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"/><path d="M9 12l2 2 4-4"/></svg>',
     verified: '<svg viewBox="0 0 22 22" width="13" height="13" aria-hidden="true" style="flex:none"><path fill="#1d9bf0" d="M20.396 11c-.018-.646-.215-1.275-.57-1.816-.354-.54-.852-.972-1.438-1.246.223-.607.27-1.264.14-1.897-.131-.634-.437-1.218-.882-1.687-.47-.445-1.053-.75-1.687-.882-.633-.13-1.29-.083-1.897.14-.273-.587-.704-1.086-1.245-1.44S11.647 1.62 11 1.604c-.646.017-1.273.213-1.813.568s-.969.854-1.24 1.44c-.608-.223-1.267-.272-1.902-.14-.635.13-1.22.436-1.69.882-.445.47-.749 1.055-.878 1.688-.13.633-.08 1.29.144 1.896-.587.274-1.087.705-1.443 1.245-.356.54-.555 1.17-.574 1.817.02.647.218 1.276.574 1.817.356.54.856.972 1.443 1.245-.224.606-.274 1.263-.144 1.896.13.634.433 1.218.877 1.688.47.443 1.054.747 1.687.878.633.132 1.29.084 1.897-.136.274.586.705 1.084 1.246 1.439.54.354 1.17.551 1.816.569.647-.016 1.276-.213 1.817-.567s.972-.854 1.245-1.44c.604.239 1.266.296 1.903.164.636-.132 1.22-.447 1.68-.907.46-.46.776-1.044.908-1.681s.075-1.299-.165-1.903c.586-.274 1.084-.705 1.439-1.246.354-.54.551-1.17.569-1.816z"/><path fill="#fff" d="M9.662 14.85l-3.429-3.428 1.293-1.302 2.072 2.072 4.4-4.794 1.347 1.246z"/></svg>',
   };
 
   const MASCOT_CLOUD_SVG = `<svg class="cp-mascot-svg" viewBox="0 0 88 80" width="66" height="60" aria-hidden="true">
+    <ellipse class="cp-m-aura" cx="48" cy="68" rx="22" ry="5.5" fill="#5bc0ff"/>
     <path class="cp-m-star" fill="#f5b301" d="M14 14 16.3 20.7 23 23 16.3 25.3 14 32 11.7 25.3 5 23 11.7 20.7Z"/>
+    <g class="cp-m-sparks">
+      <path class="cp-m-sp sp1" fill="#f5b301" d="M18 3 19.7 7.8 24.5 9.5 19.7 11.2 18 16 16.3 11.2 11.5 9.5 16.3 7.8Z"/>
+      <path class="cp-m-sp sp2" fill="#c084fc" d="M78 6 79.7 10.6 84.3 12.3 79.7 14 78 18.6 76.3 14 71.7 12.3 76.3 10.6Z"/>
+      <path class="cp-m-sp sp3" fill="#5bc0ff" d="M84 31 85.4 34.6 89 36 85.4 37.4 84 41 82.6 37.4 79 36 82.6 34.6Z"/>
+      <path class="cp-m-sp sp4" fill="#f5b301" d="M8 38 9.2 41.3 12.5 42.5 9.2 43.7 8 47 6.8 43.7 3.5 42.5 6.8 41.3Z"/>
+    </g>
+    <g class="cp-m-wand">
+      <line x1="74" y1="44" x2="86" y2="22" stroke="#f5b301" stroke-width="3" stroke-linecap="round"/>
+      <path fill="#fde047" d="M87 13 88.9 18.6 94.5 20.5 88.9 22.4 87 28 85.1 22.4 79.5 20.5 85.1 18.6Z"/>
+    </g>
     <g class="cp-m-body">
       <path fill="#1d9bf0" d="M48 11c5.2 0 9.7 3 11.7 7.4 4.8-.6 9.7 1.7 12.2 6.1 2.4 4.3 1.9 9.5-.9 13.3 3.7 3.2 4.8 8.6 2.3 13.1-2.5 4.6-7.7 6.8-12.7 5.7-2.4 4.4-7.1 7.2-12.6 7.2-5.4 0-10.1-2.8-12.5-7.1-5 1.1-10.2-1.2-12.7-5.8-2.4-4.5-1.4-9.8 2.3-13-2.9-3.8-3.3-9-1-13.3 2.5-4.4 7.4-6.7 12.2-6.1C38.3 14 42.8 11 48 11Z"/>
       <g class="cp-m-eyes">
@@ -852,13 +1014,388 @@
     </g>
   </svg>`;
 
-  const MASCOT_MINI_SVG = `<svg class="xguru-feed-mascot" viewBox="0 0 88 80" width="16" height="15" aria-hidden="true">
+  const MASCOT_MINI_SVG = `<svg class="xguru-feed-mascot" viewBox="0 0 88 80" width="22" height="20" aria-hidden="true">
     <path fill="#f5b301" d="M14 14 16.3 20.7 23 23 16.3 25.3 14 32 11.7 25.3 5 23 11.7 20.7Z"/>
     <path fill="#1d9bf0" d="M48 11c5.2 0 9.7 3 11.7 7.4 4.8-.6 9.7 1.7 12.2 6.1 2.4 4.3 1.9 9.5-.9 13.3 3.7 3.2 4.8 8.6 2.3 13.1-2.5 4.6-7.7 6.8-12.7 5.7-2.4 4.4-7.1 7.2-12.6 7.2-5.4 0-10.1-2.8-12.5-7.1-5 1.1-10.2-1.2-12.7-5.8-2.4-4.5-1.4-9.8 2.3-13-2.9-3.8-3.3-9-1-13.3 2.5-4.4 7.4-6.7 12.2-6.1C38.3 14 42.8 11 48 11Z"/>
     <rect fill="#ffffff" x="39" y="29" width="5.5" height="10" rx="2.75" transform="rotate(-8 41.7 34)"/>
     <rect fill="#ffffff" x="51" y="29" width="5.5" height="10" rx="2.75" transform="rotate(6 53.7 34)"/>
     <path d="M43 44.5c2.2 2.2 6.8 2.2 9 0" fill="none" stroke="#ffffff" stroke-width="2.8" stroke-linecap="round"/>
   </svg>`;
+
+  const SCHOLAR_MASCOT_SVG = `<svg class="xguru-scholar-mascot" viewBox="0 0 88 80" width="24" height="22" aria-hidden="true">
+    <path class="xguru-sm-star" fill="#f5b301" d="M12 18 14.1 23.4 19.5 25.5 14.1 27.6 12 33 9.9 27.6 4.5 25.5 9.9 23.4Z"/>
+    <path fill="#1d9bf0" d="M48 21c5.2 0 9.7 2.8 11.7 7 4.8-.6 9.7 1.6 12.2 5.8 2.4 4.1 1.9 9.1-.9 12.8 3.7 3 4.8 8.2 2.3 12.5-2.5 4.4-7.7 6.5-12.7 5.4-2.4 4.2-7.1 6.9-12.6 6.9-5.4 0-10.1-2.7-12.5-6.8-5 1.1-10.2-1.1-12.7-5.5-2.4-4.3-1.4-9.4 2.3-12.5-2.9-3.6-3.3-8.6-1-12.7 2.5-4.2 7.4-6.4 12.2-5.8C38.3 23.8 42.8 21 48 21Z"/>
+    <path fill="#0284c7" fill-opacity="0.38" d="M71.9 33.8c2.4 4.1 1.9 9.1-.9 12.8 3.7 3 4.8 8.2 2.3 12.5-2.5 4.4-7.7 6.5-12.7 5.4-2.4 4.2-7.1 6.9-12.6 6.9-5.4 0-10.1-2.7-12.5-6.8-4.5 1-9.1-.8-11.7-4.4 4.4 2.4 9.7 3.2 15.4 2.4 14.3-2 25.4-13.1 27.6-27.1 1.7-1 3.5-1.4 5.1-1.7Z"/>
+    <g class="xguru-sm-cap">
+      <path fill="#1e293b" stroke="#0f172a" stroke-width="1.6" stroke-linejoin="round" d="M32 23h32v5.5c-8 4-24 4-32 0Z"/>
+      <polygon fill="#334155" stroke="#0f172a" stroke-width="1.8" stroke-linejoin="round" points="48,5 76,16.5 48,27 20,16.5"/>
+      <path d="M48 15.5l22 4.5v13.5" fill="none" stroke="#f5b301" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+      <circle fill="#fde047" cx="48" cy="15.5" r="2.6"/>
+      <ellipse fill="#fde047" cx="70" cy="35.5" rx="2.6" ry="3.4"/>
+    </g>
+    <rect fill="#ffffff" x="35.5" y="38.5" width="5" height="8.6" rx="2.5"/>
+    <rect fill="#ffffff" x="53.5" y="38.5" width="5" height="8.6" rx="2.5"/>
+    <circle fill="#e0f2fe" fill-opacity="0.22" stroke="#0f172a" stroke-width="2.8" cx="38" cy="43" r="8.2"/>
+    <circle fill="#e0f2fe" fill-opacity="0.22" stroke="#0f172a" stroke-width="2.8" cx="56" cy="43" r="8.2"/>
+    <path d="M46.2 43h1.6" stroke="#0f172a" stroke-width="2.8" stroke-linecap="round"/>
+    <path d="M42.5 55.5c2.4 2.3 7.1 2.3 9.5 0" fill="none" stroke="#ffffff" stroke-width="2.8" stroke-linecap="round"/>
+  </svg>`;
+
+  const VELOCITY_MASCOT_SVGS = {
+    sprout: `<svg class="xguru-vel-ic xguru-vm-sprout" viewBox="0 0 88 80" width="18" height="16" aria-hidden="true">
+      <path class="xguru-vm-prop" d="M48 17V6" stroke="#16a34a" stroke-width="4.4" stroke-linecap="round"/>
+      <path class="xguru-vm-prop" fill="#86efac" d="M48 10c-4-7.5-13.5-7.5-15.5-1 3 5.5 11.5 6.5 15.5 1Z"/>
+      <path class="xguru-vm-prop" fill="#16a34a" d="M48 10c4-7.5 13.5-7.5 15.5-1-3 5.5-11.5 6.5-15.5 1Z"/>
+      <path fill="#4ade80" d="M48 16c5.2 0 9.7 2.8 11.7 7 4.8-.6 9.7 1.6 12.2 5.8 2.4 4.1 1.9 9.1-.9 12.8 3.7 3 4.8 8.2 2.3 12.5-2.5 4.4-7.7 6.5-12.7 5.4-2.4 4.2-7.1 6.9-12.6 6.9-5.4 0-10.1-2.7-12.5-6.8-5 1.1-10.2-1.1-12.7-5.5-2.4-4.3-1.4-9.4 2.3-12.5-2.9-3.6-3.3-8.6-1-12.7 2.5-4.2 7.4-6.4 12.2-5.8C38.3 18.8 42.8 16 48 16Z"/>
+      <path fill="#22c55e" fill-opacity="0.55" d="M71.9 28.8c2.4 4.1 1.9 9.1-.9 12.8 3.7 3 4.8 8.2 2.3 12.5-2.5 4.4-7.7 6.5-12.7 5.4-2.4 4.2-7.1 6.9-12.6 6.9-5.4 0-10.1-2.7-12.5-6.8-4.5 1-9.1-.8-11.7-4.4 4.4 2.4 9.7 3.2 15.4 2.4 14.3-2 25.4-13.1 27.6-27.1 1.7-1 3.5-1.4 5.1-1.7Z"/>
+      <rect fill="#0f4c24" x="39" y="33" width="5.2" height="9" rx="2.6" transform="rotate(-6 41.6 37.5)"/>
+      <rect fill="#0f4c24" x="51" y="33" width="5.2" height="9" rx="2.6" transform="rotate(6 53.6 37.5)"/>
+      <path d="M43 47c2.2 2 6.8 2 9 0" fill="none" stroke="#0f4c24" stroke-width="2.8" stroke-linecap="round"/>
+    </svg>`,
+    surging: `<svg class="xguru-vel-ic xguru-vm-surging" viewBox="0 0 88 80" width="18" height="16" aria-hidden="true">
+      <g class="xguru-vm-jet">
+        <path fill="#ef4444" d="M27 51c-10 3.5-19 12-20 24 11-1 20-7.5 25-17.5Z"/>
+        <path fill="#f97316" d="M26 53.5c-7.5 2.6-14 8.5-15 17 8-.9 14.5-5.5 18.5-12.5Z"/>
+        <path fill="#fde047" d="M25.5 56c-4.8 1.8-9 5.5-9.5 11 5.2-.6 9.5-3.6 12-8Z"/>
+      </g>
+      <path fill="#dc2626" d="M23 42c-7 2-12 7-13 13 6-1 11-3.5 14-7.5Z"/>
+      <path fill="#ef4444" d="M72 42c7 2 12 7 13 13-6-1-11-3.5-14-7.5Z"/>
+      <path fill="#ef4444" d="M48 3c5 4 8.5 9 9.6 14.5-6.2-2.2-13-2.2-19.2 0C39.5 12 43 7 48 3Z"/>
+      <path fill="#e2e8f0" d="M48 15c5.2 0 9.7 2.9 11.7 7.1 4.8-.6 9.7 1.6 12.2 5.9 2.4 4.2 1.9 9.2-.9 12.9 3.7 3.1 4.8 8.3 2.3 12.7-2.5 4.4-7.7 6.6-12.7 5.5-2.4 4.2-7.1 7-12.6 7-5.4 0-10.1-2.7-12.5-6.9-5 1.1-10.2-1.1-12.7-5.6-2.4-4.3-1.4-9.5 2.3-12.6-2.9-3.7-3.3-8.7-1-12.9 2.5-4.3 7.4-6.5 12.2-5.9C38.3 17.9 42.8 15 48 15Z"/>
+      <path fill="#94a3b8" fill-opacity="0.55" d="M71.9 28c2.4 4.2 1.9 9.2-.9 12.9 3.7 3.1 4.8 8.3 2.3 12.7-2.5 4.4-7.7 6.6-12.7 5.5-2.4 4.2-7.1 7-12.6 7-5.4 0-10.1-2.7-12.5-6.9-4.5 1-9.2-.8-11.8-4.5 4.5 2.4 9.9 3.2 15.6 2.4 14.5-2 25.8-13.2 28-27.3 1.6-.9 3.2-1.4 4.6-1.8Z"/>
+      <circle fill="#1d9bf0" stroke="#0f172a" stroke-width="2.2" cx="40" cy="36" r="5"/>
+      <circle fill="#1d9bf0" stroke="#0f172a" stroke-width="2.2" cx="56" cy="36" r="5"/>
+      <circle fill="#ffffff" cx="38.5" cy="34.4" r="1.6"/>
+      <circle fill="#ffffff" cx="54.5" cy="34.4" r="1.6"/>
+      <path d="M42.5 46.5c2.6 2.7 8.4 2.7 11 0" fill="none" stroke="#0f172a" stroke-width="2.8" stroke-linecap="round"/>
+    </svg>`,
+    viral: `<svg class="xguru-vel-ic xguru-vm-viral" viewBox="0 0 88 80" width="18" height="16" aria-hidden="true">
+      <g class="xguru-vm-flame">
+        <path fill="#dc2626" d="M48 0c7 7 10 12.5 7.2 19 3.8-2.8 6-6 6.8-9.8 6 5.2 8.6 12.2 5 19.6-7.5-4.2-24.5-4.2-31.5 0-3.5-6.8-.6-14.6 6.2-19.3 0 3.5 1.4 5.9 3.7 7.4C43.2 10.4 45 5.2 48 0Z"/>
+        <path fill="#f97316" d="M48 6c4.2 4.6 6 8.2 4.4 12.6 2.3-1.7 3.7-3.8 4.2-6.2 3.8 3.4 5.2 7.8 3 12.6-4.8-2.6-15.4-2.6-19.8 0-2.2-4.4-.3-9.4 3.8-12.4 0 2.2.9 3.8 2.4 4.8C45 12.8 46.2 9.4 48 6Z"/>
+        <path fill="#fde047" d="M48 12c2.2 2.6 3.2 4.8 2.2 7.4 2 1.8 2.6 4.4 1.4 7-2.6-1.4-8.2-1.4-10.6 0-1.2-2.4-.2-5.2 2-6.8 1.8-2.2 3.4-4.8 5-7.6Z"/>
+      </g>
+      <path class="xguru-vm-star" fill="#fde047" d="M13 18 15.2 23.8 21 26 15.2 28.2 13 34 10.8 28.2 5 26 10.8 23.8Z"/>
+      <path class="xguru-vm-star2" fill="#fde047" d="M77 14 78.7 18.8 83.5 20.5 78.7 22.2 77 27 75.3 22.2 70.5 20.5 75.3 18.8Z"/>
+      <path fill="#f97316" d="M48 16c5.2 0 9.7 2.9 11.7 7.1 4.8-.6 9.7 1.6 12.2 5.9 2.4 4.2 1.9 9.2-.9 12.9 3.7 3.1 4.8 8.3 2.3 12.7-2.5 4.4-7.7 6.6-12.7 5.5-2.4 4.2-7.1 7-12.6 7-5.4 0-10.1-2.7-12.5-6.9-5 1.1-10.2-1.1-12.7-5.6-2.4-4.3-1.4-9.5 2.3-12.6-2.9-3.7-3.3-8.7-1-12.9 2.5-4.3 7.4-6.5 12.2-5.9C38.3 18.9 42.8 16 48 16Z"/>
+      <ellipse fill="#fde047" fill-opacity="0.45" cx="48" cy="46" rx="18" ry="13"/>
+      <rect fill="#18181b" stroke="#fde047" stroke-width="2" x="33" y="31" width="12.5" height="9" rx="3"/>
+      <rect fill="#18181b" stroke="#fde047" stroke-width="2" x="49.5" y="31" width="12.5" height="9" rx="3"/>
+      <path d="M45.5 35h4" stroke="#fde047" stroke-width="2.2" stroke-linecap="round"/>
+      <path fill="#ffffff" d="M41 45.5h14c-.7 5.2-3.6 8.3-7 8.3s-6.3-3.1-7-8.3Z"/>
+    </svg>`,
+  };
+
+  const PRO_MASCOT_SVG = `<svg class="xguru-pro-mascot" viewBox="0 0 96 88" width="54" height="50" aria-hidden="true">
+    <path class="xguru-pm-star" fill="#fde047" d="M13 21 15.1 26.4 20.5 28.5 15.1 30.6 13 36 10.9 30.6 5.5 28.5 10.9 26.4Z"/>
+    <path class="xguru-pm-star2" fill="#93c5fd" d="M83 14 84.7 18.3 89 20 84.7 21.7 83 26 81.3 21.7 77 20 81.3 18.3Z"/>
+    <g class="xguru-pm-crown">
+      <path fill="#fde047" stroke="#b45309" stroke-width="2" stroke-linejoin="round" d="M32 23 28 10 39 16 48 5 57 16 68 10 64 23Z"/>
+      <rect fill="#f59e0b" stroke="#b45309" stroke-width="1.6" x="31" y="21" width="34" height="4.5" rx="2.2"/>
+      <polygon fill="#1d9bf0" stroke="#ffffff" stroke-width="1.2" points="48,12 52.2,16.5 48,21 43.8,16.5"/>
+      <circle fill="#ffffff" cx="28" cy="9.5" r="2.2"/>
+      <circle fill="#ffffff" cx="48" cy="4.5" r="2.4"/>
+      <circle fill="#ffffff" cx="68" cy="9.5" r="2.2"/>
+    </g>
+    <path fill="#fbbf24" stroke="#b45309" stroke-width="1.8" stroke-linejoin="round" d="M48 23c5.2 0 9.7 2.8 11.7 7 4.8-.6 9.7 1.6 12.2 5.8 2.4 4.1 1.9 9.1-.9 12.8 3.7 3 4.8 8.2 2.3 12.5-2.5 4.4-7.7 6.5-12.7 5.4-2.4 4.2-7.1 6.9-12.6 6.9-5.4 0-10.1-2.7-12.5-6.8-5 1.1-10.2-1.1-12.7-5.5-2.4-4.3-1.4-9.4 2.3-12.5-2.9-3.6-3.3-8.6-1-12.7 2.5-4.2 7.4-6.4 12.2-5.8C38.3 25.8 42.8 23 48 23Z"/>
+    <path fill="#f59e0b" fill-opacity="0.6" d="M71.9 35.8c2.4 4.1 1.9 9.1-.9 12.8 3.7 3 4.8 8.2 2.3 12.5-2.5 4.4-7.7 6.5-12.7 5.4-2.4 4.2-7.1 6.9-12.6 6.9-5.4 0-10.1-2.7-12.5-6.8-4.5 1-9.1-.8-11.7-4.4 4.4 2.4 9.7 3.2 15.4 2.4 14.3-2 25.4-13.1 27.6-27.1 1.7-1 3.5-1.4 5.1-1.7Z"/>
+    <ellipse fill="#fef3c7" fill-opacity="0.55" cx="35" cy="36" rx="5.5" ry="3.2" transform="rotate(-24 35 36)"/>
+    <ellipse fill="#fb7185" fill-opacity="0.38" cx="33.5" cy="51.5" rx="4.2" ry="2.5"/>
+    <ellipse fill="#fb7185" fill-opacity="0.38" cx="62.5" cy="51.5" rx="4.2" ry="2.5"/>
+    <rect fill="#451a03" x="37" y="40" width="5.2" height="8.2" rx="2.6"/>
+    <circle fill="#ffffff" cx="38.7" cy="42.1" r="1.3"/>
+    <circle fill="#bae6fd" fill-opacity="0.34" stroke="#92400e" stroke-width="2.2" cx="56.5" cy="44" r="6.8"/>
+    <circle fill="none" stroke="#fef08a" stroke-width="1.2" cx="56.5" cy="44" r="5.6"/>
+    <rect fill="#451a03" x="54.1" y="40.3" width="4.8" height="7.6" rx="2.4"/>
+    <circle fill="#ffffff" cx="55.6" cy="42.3" r="1.2"/>
+    <path d="M63.3 45c2.8 4.2 3.4 9.5 1.2 14.5" fill="none" stroke="#92400e" stroke-width="1.6" stroke-linecap="round" stroke-dasharray="2 2"/>
+    <path d="M42.5 54.5c2.6 2.8 8.4 2.8 11 0" fill="none" stroke="#451a03" stroke-width="2.6" stroke-linecap="round"/>
+    <g class="xguru-pm-coin">
+      <circle fill="#fde047" stroke="#92400e" stroke-width="2" cx="72" cy="64" r="11.5"/>
+      <circle fill="none" stroke="#d97706" stroke-width="1.3" cx="72" cy="64" r="8.2"/>
+      <path d="M72 57.5v13M75.3 60.6c0-1.4-1.5-2.3-3.3-2.3s-3.2.9-3.2 2.3c0 1.5 1.4 2.1 3.2 2.6 1.9.5 3.3 1.1 3.3 2.7 0 1.4-1.5 2.4-3.3 2.4s-3.3-1-3.3-2.4" fill="none" stroke="#92400e" stroke-width="1.8" stroke-linecap="round"/>
+    </g>
+  </svg>`;
+
+  const PRO_MASCOT_MINI_SVG = `<svg class="xguru-pro-mascot-mini" viewBox="0 0 88 80" width="18" height="17" aria-hidden="true">
+    <path class="xguru-pm-spark" fill="#fde047" d="M11 16 13 21 18 23 13 25 11 30 9 25 4 23 9 21Z"/>
+    <path fill="#fde047" stroke="#92400e" stroke-width="2.4" stroke-linejoin="round" d="M30 21 26 7 38 14 47 3 56 14 68 7 64 21Z"/>
+    <polygon fill="#1d9bf0" points="47,10 51.2,14.8 47,19.5 42.8,14.8"/>
+    <path fill="#fbbf24" stroke="#92400e" stroke-width="2.2" stroke-linejoin="round" d="M47 19c5.2 0 9.7 2.8 11.7 7 4.8-.6 9.7 1.6 12.2 5.8 2.4 4.1 1.9 9.1-.9 12.8 3.7 3 4.8 8.2 2.3 12.5-2.5 4.4-7.7 6.5-12.7 5.4-2.4 4.2-7.1 6.9-12.6 6.9-5.4 0-10.1-2.7-12.5-6.8-5 1.1-10.2-1.1-12.7-5.5-2.4-4.3-1.4-9.4 2.3-12.5-2.9-3.6-3.3-8.6-1-12.7 2.5-4.2 7.4-6.4 12.2-5.8C37.3 21.8 41.8 19 47 19Z"/>
+    <path fill="#f59e0b" fill-opacity="0.65" d="M70.9 31.8c2.4 4.1 1.9 9.1-.9 12.8 3.7 3 4.8 8.2 2.3 12.5-2.5 4.4-7.7 6.5-12.7 5.4-2.4 4.2-7.1 6.9-12.6 6.9-5.4 0-10.1-2.7-12.5-6.8-4.5 1-9.1-.8-11.7-4.4 4.4 2.4 9.7 3.2 15.4 2.4 14.3-2 25.4-13.1 27.6-27.1 1.7-1 3.5-1.4 5.1-1.7Z"/>
+    <rect fill="#451a03" x="35.5" y="36" width="5.5" height="9" rx="2.7"/>
+    <circle fill="#bae6fd" fill-opacity="0.35" stroke="#78350f" stroke-width="2.6" cx="56" cy="40.5" r="7.2"/>
+    <rect fill="#451a03" x="53.5" y="36.2" width="5" height="8.4" rx="2.5"/>
+    <path d="M41.5 51.5c2.6 2.8 8.4 2.8 11 0" fill="none" stroke="#451a03" stroke-width="3" stroke-linecap="round"/>
+    <circle fill="#fde047" stroke="#92400e" stroke-width="2.4" cx="71" cy="60" r="10.5"/>
+    <path d="M71 54.5v11M73.8 57.2c0-1.2-1.3-1.9-2.8-1.9s-2.7.8-2.7 1.9c0 1.2 1.2 1.8 2.7 2.2 1.6.4 2.8 1 2.8 2.3 0 1.2-1.3 2-2.8 2s-2.8-.8-2.8-2" fill="none" stroke="#92400e" stroke-width="2" stroke-linecap="round"/>
+  </svg>`;
+
+  const PRO_PERK_SPIRITS = {
+    cloud: `<svg class="xguru-perk-spirit-svg xguru-perk-spirit-cloud" viewBox="0 0 88 80" width="34" height="31" aria-hidden="true">
+      <path fill="#f5b301" d="M13 18 14.9 22.8 19.7 24.7 14.9 26.6 13 31.4 11.1 26.6 6.3 24.7 11.1 22.8Z"/>
+      <path d="M31 15c4.5-6 14.5-8 23-4.5" fill="none" stroke="#38bdf8" stroke-width="3.2" stroke-linecap="round"/>
+      <path fill="#38bdf8" d="M55 6l5 6.5-8 1.5Z"/>
+      <path fill="#1d9bf0" d="M44 19c4.8 0 9 2.6 10.8 6.4 4.4-.6 8.9 1.5 11.2 5.4 2.2 3.8 1.8 8.4-.8 11.8 3.4 2.8 4.4 7.6 2.1 11.6-2.3 4.1-7.1 6-11.7 5-2.2 3.9-6.5 6.4-11.6 6.4-5 0-9.3-2.5-11.5-6.3-4.6 1-9.4-1-11.7-5.1-2.2-4-1.3-8.7 2.1-11.6-2.7-3.4-3-8-.9-11.8 2.3-3.9 6.8-6 11.2-5.4C35 21.6 39.2 19 44 19Z"/>
+      <rect fill="#ffffff" x="35.5" y="34.5" width="5" height="9" rx="2.5" transform="rotate(-6 38 39)"/>
+      <rect fill="#ffffff" x="46.5" y="34.5" width="5" height="9" rx="2.5" transform="rotate(6 49 39)"/>
+      <path d="M39.5 48.5c2 2 6.5 2 8.5 0" fill="none" stroke="#ffffff" stroke-width="2.6" stroke-linecap="round"/>
+      <path fill="#e0f2fe" stroke="#0284c7" stroke-width="2" stroke-linejoin="round" d="M22 73h44c6.6 0 11.5-4.3 11.5-9.8 0-4.9-3.9-8.9-9.1-9.5-1.5-5.6-6.9-9.7-13.4-9.7-4.7 0-8.9 2.1-11.5 5.4-1.7-1-3.7-1.6-5.9-1.6-5.5 0-10.1 3.8-11.2 8.8-4.5.9-7.9 4.5-7.9 8.9C18.5 69.8 20 73 22 73Z"/>
+    </svg>`,
+    ai: `<svg class="xguru-perk-spirit-svg xguru-perk-spirit-ai" viewBox="0 0 88 80" width="34" height="31" aria-hidden="true">
+      <path fill="#fde047" d="M13 13 15 18.2 20.2 20.2 15 22.2 13 27.4 11 22.2 5.8 20.2 11 18.2Z"/>
+      <path fill="#c084fc" d="M77 6 78.6 10.2 82.8 11.8 78.6 13.4 77 17.6 75.4 13.4 71.2 11.8 75.4 10.2Z"/>
+      <path fill="#38bdf8" d="M81 36 82.3 39.2 85.5 40.5 82.3 41.8 81 45 79.7 41.8 76.5 40.5 79.7 39.2Z"/>
+      <path fill="#1d9bf0" d="M40 16c5 0 9.3 2.8 11.2 6.8 4.6-.6 9.3 1.6 11.7 5.7 2.3 4 1.8 8.8-.9 12.4 3.5 2.9 4.6 7.9 2.2 12.1-2.4 4.2-7.4 6.2-12.2 5.2-2.3 4.1-6.8 6.7-12 6.7-5.2 0-9.7-2.6-12-6.6-4.8 1-9.8-1.1-12.2-5.3-2.3-4.2-1.3-9 2.2-12.1-2.8-3.5-3.2-8.3-1-12.3 2.4-4.1 7.1-6.3 11.7-5.7C30.7 18.8 35 16 40 16Z"/>
+      <rect fill="#ffffff" x="31.5" y="33" width="5.2" height="9.4" rx="2.6" transform="rotate(-7 34.1 37.7)"/>
+      <rect fill="#ffffff" x="43" y="33" width="5.2" height="9.4" rx="2.6" transform="rotate(6 45.6 37.7)"/>
+      <path d="M35.5 47.8c2.2 2.2 6.8 2.2 9 0" fill="none" stroke="#ffffff" stroke-width="2.7" stroke-linecap="round"/>
+      <line x1="61" y1="53" x2="75" y2="27" stroke="#f59e0b" stroke-width="3.6" stroke-linecap="round"/>
+      <path fill="#fde047" stroke="#d97706" stroke-width="1.3" stroke-linejoin="round" d="M76 16 78.2 21.8 84 24 78.2 26.2 76 32 73.8 26.2 68 24 73.8 21.8Z"/>
+    </svg>`,
+    packs: `<svg class="xguru-perk-spirit-svg xguru-perk-spirit-packs" viewBox="0 0 88 80" width="34" height="31" aria-hidden="true">
+      <path fill="#fde047" d="M12 13 13.8 17.6 18.4 19.4 13.8 21.2 12 25.8 10.2 21.2 5.6 19.4 10.2 17.6Z"/>
+      <path fill="#8b5cf6" d="M35 16c4.8 0 8.9 2.6 10.7 6.4 4.4-.6 8.9 1.5 11.2 5.4 2.2 3.8 1.8 8.4-.8 11.8 3.4 2.8 4.4 7.6 2.1 11.6-2.3 4.1-7.1 6-11.7 5-2.2 3.9-6.5 6.4-11.5 6.4-5 0-9.3-2.5-11.5-6.3-4.6 1-9.4-1-11.7-5.1-2.2-4-1.3-8.7 2.1-11.6-2.7-3.4-3-8-.9-11.8 2.3-3.9 6.8-6 11.2-5.4C26.1 18.6 30.2 16 35 16Z"/>
+      <path fill="#7c3aed" fill-opacity="0.55" d="M56.9 27.8c2.2 3.8 1.8 8.4-.8 11.8 3.4 2.8 4.4 7.6 2.1 11.6-2.3 4.1-7.1 6-11.7 5-2.2 3.9-6.5 6.4-11.5 6.4-5 0-9.3-2.5-11.5-6.3 8.2 1.8 19.2-2.2 26.2-10.2 4.1-4.7 6.4-11.2 7.2-18.3Z"/>
+      <rect fill="#ffffff" x="26.5" y="32" width="5" height="9" rx="2.5" transform="rotate(-6 29 36.5)"/>
+      <rect fill="#ffffff" x="37.5" y="32" width="5" height="9" rx="2.5" transform="rotate(6 40 36.5)"/>
+      <path d="M30.5 46c2 2 6.2 2 8.2 0" fill="none" stroke="#ffffff" stroke-width="2.6" stroke-linecap="round"/>
+      <g transform="rotate(6 64 51)">
+        <rect fill="#0f172a" stroke="#fbbf24" stroke-width="2.2" x="45" y="31" width="36" height="40" rx="7"/>
+        <circle fill="#38bdf8" cx="56" cy="43" r="5"/>
+        <rect fill="#e2e8f0" x="64" y="40.5" width="11" height="4" rx="2"/>
+        <rect fill="#38bdf8" x="51" y="53" width="24" height="3.5" rx="1.75"/>
+        <rect fill="#fbbf24" x="51" y="60" width="18" height="3.5" rx="1.75"/>
+      </g>
+    </svg>`,
+  };
+
+  const AI_ENGINE_SPIRITS = {
+    grok: `<svg class="xguru-eng-spirit xguru-eng-grok" viewBox="0 0 112 76" width="72" height="49" aria-hidden="true">
+      <ellipse cx="56" cy="67" rx="44" ry="5" fill="#0f172a" fill-opacity="0.13"/>
+      <path fill="#f5b301" d="M13 10 14.8 14.8 19.6 16.6 14.8 18.4 13 23.2 11.2 18.4 6.4 16.6 11.2 14.8Z"/>
+      <circle fill="#38bdf8" fill-opacity="0.7" cx="25" cy="9" r="2.2"/>
+      <g transform="translate(80 35)">
+        <circle cx="0" cy="0" r="22" fill="#0f1419" stroke="#475569" stroke-width="2"/>
+        <circle cx="0" cy="0" r="19" fill="none" stroke="#1e293b" stroke-width="1"/>
+        <path d="M-8.8 10.2 L9.4 -10.8" fill="none" stroke="#ffffff" stroke-width="3.4" stroke-linecap="round"/>
+        <path d="M9.6 -5.2 A11.2 11.2 0 1 1 -6.2 -9.4" fill="none" stroke="#ffffff" stroke-width="3.2" stroke-linecap="round"/>
+      </g>
+      <g transform="translate(35 45) rotate(-18)">
+        <g transform="scale(0.82) translate(-48 -39)">
+          <path fill="#1d9bf0" d="M48 11c5.2 0 9.7 3 11.7 7.4 4.8-.6 9.7 1.7 12.2 6.1 2.4 4.3 1.9 9.5-.9 13.3 3.7 3.2 4.8 8.6 2.3 13.1-2.5 4.6-7.7 6.8-12.7 5.7-2.4 4.4-7.1 7.2-12.6 7.2-5.4 0-10.1-2.8-12.5-7.1-5 1.1-10.2-1.2-12.7-5.8-2.4-4.5-1.4-9.8 2.3-13-2.9-3.8-3.3-9-1-13.3 2.5-4.4 7.4-6.7 12.2-6.1C38.3 14 42.8 11 48 11Z"/>
+          <path fill="#0284c7" fill-opacity="0.34" d="M71.9 24.5c2.4 4.3 1.9 9.5-.9 13.3 3.7 3.2 4.8 8.6 2.3 13.1-2.5 4.6-7.7 6.8-12.7 5.7-2.4 4.4-7.1 7.2-12.6 7.2-5.4 0-10.1-2.8-12.5-7.1-4.5 1-9.2-.8-11.8-4.5 4.5 2.4 9.8 3.2 15.5 2.4 14.3-2 25.4-13.1 27.6-27.1 1.7-1 3.5-1.4 5.1-3Z"/>
+          <ellipse fill="#bae6fd" fill-opacity="0.48" cx="35" cy="24" rx="5.2" ry="3" transform="rotate(-22 35 24)"/>
+          <ellipse fill="#fb7185" fill-opacity="0.42" cx="33" cy="43" rx="4.2" ry="2.5"/>
+          <ellipse fill="#fb7185" fill-opacity="0.42" cx="62" cy="43" rx="4.2" ry="2.5"/>
+          <path d="M36.5 36.5c2.2-3 5.8-3 8 0" fill="none" stroke="#ffffff" stroke-width="3.2" stroke-linecap="round"/>
+          <path d="M51.5 36.5c2.2-3 5.8-3 8 0" fill="none" stroke="#ffffff" stroke-width="3.2" stroke-linecap="round"/>
+          <path d="M43.5 45.5c2.2 2.2 6.8 2.2 9 0" fill="none" stroke="#ffffff" stroke-width="2.8" stroke-linecap="round"/>
+          <path d="M26 48c-4.2 3.2-5 7.6-2.5 10.6 2.2 2.6 6 2.2 8.2-.4" fill="none" stroke="#1d9bf0" stroke-width="7.2" stroke-linecap="round"/>
+          <path d="M68 42c6.5-1.5 11.2-5.5 12.6-10" fill="none" stroke="#1d9bf0" stroke-width="7.2" stroke-linecap="round"/>
+        </g>
+      </g>
+    </svg>`,
+    pro: `<svg class="xguru-eng-spirit xguru-eng-pro" viewBox="0 0 112 76" width="72" height="49" aria-hidden="true">
+      <ellipse cx="56" cy="67" rx="41" ry="5.5" fill="#fbbf24" fill-opacity="0.22"/>
+      <path fill="#fde047" d="M18 16 20 21 25 23 20 25 18 30 16 25 11 23 16 21Z"/>
+      <path fill="#38bdf8" d="M94 14 95.6 18.2 99.8 19.8 95.6 21.4 94 25.6 92.4 21.4 88.2 19.8 92.4 18.2Z"/>
+      <circle fill="#fbbf24" cx="88" cy="36" r="2.2"/>
+      <g transform="translate(56 27)">
+        <g transform="scale(0.65) translate(-48 -44)">
+          <path fill="#fde047" stroke="#b45309" stroke-width="2.2" stroke-linejoin="round" d="M32 23 28 10 39 16 48 5 57 16 68 10 64 23Z"/>
+          <rect fill="#f59e0b" stroke="#b45309" stroke-width="1.8" x="31" y="21" width="34" height="4.5" rx="2.2"/>
+          <polygon fill="#1d9bf0" stroke="#ffffff" stroke-width="1.3" points="48,12 52.2,16.5 48,21 43.8,16.5"/>
+          <circle fill="#ffffff" cx="28" cy="9.5" r="2.2"/>
+          <circle fill="#ffffff" cx="48" cy="4.5" r="2.4"/>
+          <circle fill="#ffffff" cx="68" cy="9.5" r="2.2"/>
+          <path fill="#fbbf24" stroke="#b45309" stroke-width="2" stroke-linejoin="round" d="M48 23c5.2 0 9.7 2.8 11.7 7 4.8-.6 9.7 1.6 12.2 5.8 2.4 4.1 1.9 9.1-.9 12.8 3.7 3 4.8 8.2 2.3 12.5-2.5 4.4-7.7 6.5-12.7 5.4-2.4 4.2-7.1 6.9-12.6 6.9-5.4 0-10.1-2.7-12.5-6.8-5 1.1-10.2-1.1-12.7-5.5-2.4-4.3-1.4-9.4 2.3-12.5-2.9-3.6-3.3-8.6-1-12.7 2.5-4.2 7.4-6.4 12.2-5.8C38.3 25.8 42.8 23 48 23Z"/>
+          <path fill="#f59e0b" fill-opacity="0.58" d="M71.9 35.8c2.4 4.1 1.9 9.1-.9 12.8 3.7 3 4.8 8.2 2.3 12.5-2.5 4.4-7.7 6.5-12.7 5.4-2.4 4.2-7.1 6.9-12.6 6.9-5.4 0-10.1-2.7-12.5-6.8-4.5 1-9.1-.8-11.7-4.4 4.4 2.4 9.7 3.2 15.4 2.4 14.3-2 25.4-13.1 27.6-27.1 1.7-1 3.5-1.4 5.1-1.7Z"/>
+          <ellipse fill="#fb7185" fill-opacity="0.42" cx="33.5" cy="51.5" rx="4.2" ry="2.5"/>
+          <ellipse fill="#fb7185" fill-opacity="0.42" cx="62.5" cy="51.5" rx="4.2" ry="2.5"/>
+          <rect fill="#451a03" x="37" y="40" width="5.4" height="8.6" rx="2.7"/>
+          <circle fill="#ffffff" cx="38.8" cy="42.2" r="1.4"/>
+          <rect fill="#451a03" x="53.6" y="40" width="5.4" height="8.6" rx="2.7"/>
+          <circle fill="#ffffff" cx="55.4" cy="42.2" r="1.4"/>
+          <path d="M42.5 54.5c2.6 2.8 8.4 2.8 11 0" fill="none" stroke="#451a03" stroke-width="2.8" stroke-linecap="round"/>
+        </g>
+      </g>
+      <path fill="#e0f2fe" stroke="#38bdf8" stroke-width="2.2" stroke-linejoin="round" d="M26 65h60c7.2 0 12.5-4.3 12.5-9.8 0-4.9-4.1-8.8-9.8-9.5-1.6-4.8-6.4-8.2-12.2-8.2-3.7 0-7.1 1.4-9.5 3.8-2.8-2.8-6.8-4.5-11.3-4.5-5.8 0-10.7 3.3-12.7 8-1.4-.5-3-.8-4.7-.8-6.1 0-11 4.1-11.6 9.3-4.4.9-7.7 4.3-7.7 8.4C19 62.6 21.8 65 26 65Z"/>
+      <path fill="#ffffff" fill-opacity="0.68" d="M29 59.5c2.8-3.8 7.6-5.2 12.5-4.5 2.4-4.2 7.5-6.6 13-6 4.4.5 8 2.6 10.2 5.6 4.2-1.8 9.2-1.2 12.8 1.5 2.4 1.8 3.6 3.8 3.5 5.6H29Z"/>
+    </svg>`,
+    custom: `<svg class="xguru-eng-spirit xguru-eng-custom" viewBox="0 0 112 76" width="72" height="49" aria-hidden="true">
+      <ellipse cx="56" cy="67" rx="44" ry="5" fill="#0f172a" fill-opacity="0.13"/>
+      <path fill="#fde047" d="M13 11 14.8 15.6 19.4 17.4 14.8 19.2 13 23.8 11.2 19.2 6.6 17.4 11.2 15.6Z"/>
+      <g>
+        <rect x="57" y="13" width="44" height="43" rx="9" fill="#0f172a" stroke="#64748b" stroke-width="2"/>
+        <circle cx="65.5" cy="21" r="2" fill="#ef4444"/>
+        <circle cx="72.5" cy="21" r="2" fill="#fbbf24"/>
+        <circle cx="79.5" cy="21" r="2" fill="#22c55e"/>
+        <path d="M68.5 31c-2.5 0-3 1.5-3 3.2v2c0 1.4-1 2.2-2.2 2.4 1.2.2 2.2 1 2.2 2.4v2c0 1.7.5 3.2 3 3.2" fill="none" stroke="#38bdf8" stroke-width="2.2" stroke-linecap="round"/>
+        <path d="M89.5 31c2.5 0 3 1.5 3 3.2v2c0 1.4 1 2.2 2.2 2.4-1.2.2-2.2 1-2.2 2.4v2c0 1.7-.5 3.2-3 3.2" fill="none" stroke="#38bdf8" stroke-width="2.2" stroke-linecap="round"/>
+        <rect x="73" y="34.5" width="12" height="2.8" rx="1.4" fill="#fbbf24"/>
+        <rect x="73" y="40.5" width="9" height="2.8" rx="1.4" fill="#a78bfa"/>
+      </g>
+      <g transform="translate(36 42) scale(0.74) translate(-48 -39)">
+        <path fill="#8b5cf6" d="M48 11c5.2 0 9.7 3 11.7 7.4 4.8-.6 9.7 1.7 12.2 6.1 2.4 4.3 1.9 9.5-.9 13.3 3.7 3.2 4.8 8.6 2.3 13.1-2.5 4.6-7.7 6.8-12.7 5.7-2.4 4.4-7.1 7.2-12.6 7.2-5.4 0-10.1-2.8-12.5-7.1-5 1.1-10.2-1.2-12.7-5.8-2.4-4.5-1.4-9.8 2.3-13-2.9-3.8-3.3-9-1-13.3 2.5-4.4 7.4-6.7 12.2-6.1C38.3 14 42.8 11 48 11Z"/>
+        <path fill="#7c3aed" fill-opacity="0.45" d="M71.9 24.5c2.4 4.3 1.9 9.5-.9 13.3 3.7 3.2 4.8 8.6 2.3 13.1-2.5 4.6-7.7 6.8-12.7 5.7-2.4 4.4-7.1 7.2-12.6 7.2-5.4 0-10.1-2.8-12.5-7.1-4.5 1-9.2-.8-11.8-4.5 4.5 2.4 9.8 3.2 15.5 2.4 14.3-2 25.4-13.1 27.6-27.1 1.7-1 3.5-1.4 5.1-3Z"/>
+        <rect fill="#ffffff" x="35.5" y="30" width="5.2" height="8.8" rx="2.6"/>
+        <rect fill="#ffffff" x="54.3" y="30" width="5.2" height="8.8" rx="2.6"/>
+        <circle fill="#e0f2fe" fill-opacity="0.22" stroke="#1e1b4b" stroke-width="2.8" cx="38" cy="34.5" r="8.2"/>
+        <circle fill="#e0f2fe" fill-opacity="0.22" stroke="#1e1b4b" stroke-width="2.8" cx="57" cy="34.5" r="8.2"/>
+        <path d="M46.2 34.5h2.6" stroke="#1e1b4b" stroke-width="2.8" stroke-linecap="round"/>
+        <path d="M42.5 48c2.4 2.4 7.2 2.4 9.6 0" fill="none" stroke="#ffffff" stroke-width="2.8" stroke-linecap="round"/>
+      </g>
+      <g transform="translate(56 49) rotate(-14)">
+        <circle cx="0" cy="0" r="6" fill="#fbbf24" stroke="#b45309" stroke-width="1.8"/>
+        <circle cx="-0.5" cy="0" r="2.2" fill="#ffffff"/>
+        <path d="M5.5 0h13v3.8h-3V1.8h-2.5v2h-2.6V1.8H5.5Z" fill="#fbbf24" stroke="#b45309" stroke-width="1.4" stroke-linejoin="round"/>
+      </g>
+    </svg>`,
+  };
+
+  const PRO_PAY_LOGOS = {
+    alipay: `<svg class="pay-ic pay-alipay" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
+      <rect width="24" height="24" rx="5.5" fill="#1677FF"/>
+      <path d="M12 4.6v3.1M7.1 7.7h9.8M8.3 10.6h7.4c-.9 2.4-2.8 4.4-5.4 5.5-1.9.8-3.9.4-4.3-.9-.4-1.3.7-2.6 2.7-2.8 2.2-.2 5.4 1.2 10.1 3.7" fill="none" stroke="#ffffff" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
+    </svg>`,
+    wechat: `<svg class="pay-ic pay-wechat" viewBox="0 0 24 24" width="16" height="16" aria-hidden="true">
+      <rect width="24" height="24" rx="5.5" fill="#07C160"/>
+      <path fill="#ffffff" d="M12 5.4c-4.2 0-7.5 2.7-7.5 6 0 1.8 1 3.4 2.6 4.5l-.7 2.5 2.7-1.4c.9.2 1.9.4 2.9.4 4.2 0 7.5-2.7 7.5-6s-3.3-6-7.5-6Z"/>
+      <path d="M8.9 11.4l2.1 2.1 4.2-4.1" fill="none" stroke="#07C160" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>
+    </svg>`,
+    card: `<svg class="pay-ic pay-card" viewBox="0 0 24 18" width="18" height="13" aria-hidden="true">
+      <rect x="0.5" y="1" width="23" height="16" rx="3.2" fill="#1d4ed8"/>
+      <rect x="0.5" y="4.4" width="23" height="3" fill="#0f172a" fill-opacity="0.38"/>
+      <rect x="3.5" y="9.8" width="4.8" height="3.6" rx="0.9" fill="#fbbf24"/>
+      <rect x="11.5" y="11" width="8.5" height="1.8" rx="0.9" fill="#bfdbfe" fill-opacity="0.85"/>
+    </svg>`,
+    visa: `<svg class="pay-ic pay-visa" viewBox="0 0 60 20" width="31" height="11" aria-hidden="true">
+      <path fill="#f7b600" d="M2 3.2h6.8l1.7 8.4L6.8 6c-.5-.8-1.4-1.5-2.7-2L2 3.2Z"/>
+      <path class="pay-visa-txt" d="M15.4 3.2h4.4l-5.7 13.6H9.6L6.6 5.6c2.6 1.5 4.4 3.6 5.1 6.1l3.7-8.5Zm9.1 0-2.9 13.6h-3.6l2.9-13.6h3.6Zm11.7 1.3-.9 2.9c-.9-.4-2-.7-3.2-.7-1.5 0-2.2.5-2.2 1.2 0 .8 1.1 1.2 2.4 1.8 2.2 1 3.3 2.1 3.3 3.9 0 2.9-2.5 4.5-6.2 4.5-1.8 0-3.5-.4-4.5-.9l.9-3c1.1.5 2.4.9 3.8.9 1.3 0 2.3-.5 2.3-1.3 0-.8-.8-1.2-2.2-1.8-1.8-.8-3.5-1.9-3.5-4.1 0-2.7 2.4-4.4 5.9-4.4 1.6 0 3 .3 4 .9ZM44.4 3.2h3.4l2.9 13.6h-3.4l-.4-2.1h-4.4l-.9 2.1h-3.8l6.6-13.6Zm-.5 4.2-2.1 4.8h3l-.9-4.8Z"/>
+    </svg>`,
+    mastercard: `<svg class="pay-ic pay-mc" viewBox="0 0 26 16" width="21" height="13" aria-hidden="true">
+      <circle cx="9.2" cy="8" r="6.2" fill="#EB001B"/>
+      <circle cx="16.8" cy="8" r="6.2" fill="#F79E1B"/>
+      <path fill="#FF5F00" d="M13 3.1a6.2 6.2 0 0 1 0 9.8 6.2 6.2 0 0 1 0-9.8Z"/>
+    </svg>`,
+    apple: `<svg class="pay-ic pay-apple" viewBox="0 0 18 22" width="11" height="13" aria-hidden="true">
+      <path fill="currentColor" d="M14.7 11.7c0-2.4 2-3.6 2.1-3.7-1.1-1.7-2.9-1.9-3.5-1.9-1.5-.2-2.9.9-3.7.9-.8 0-2-.9-3.2-.8-1.7 0-3.2 1-4 2.4-1.7 3-.4 7.4 1.2 9.8.8 1.2 1.8 2.5 3.1 2.4 1.2 0 1.7-.8 3.2-.8s1.9.8 3.2.8c1.3 0 2.2-1.2 3-2.4.9-1.4 1.3-2.7 1.3-2.8-.1 0-2.7-1.1-2.7-3.9ZM12.3 4.5c.7-.8 1.1-2 1-3.1-1 .1-2.1.6-2.8 1.4-.6.7-1.1 1.9-1 3 1.1.1 2.2-.5 2.8-1.3Z"/>
+    </svg>`,
+    google: `<svg class="pay-ic pay-google" viewBox="0 0 24 24" width="13" height="13" aria-hidden="true">
+      <path fill="#4285F4" d="M23.5 12.3c0-.8-.1-1.6-.2-2.3H12v4.5h6.5c-.3 1.5-1.1 2.8-2.4 3.6v3h3.9c2.3-2.1 3.5-5.2 3.5-8.8Z"/>
+      <path fill="#34A853" d="M12 24c3.2 0 6-1.1 8-2.9l-3.9-3c-1.1.7-2.5 1.2-4.1 1.2-3.1 0-5.8-2.1-6.7-5H1.3v3.1C3.3 21.4 7.3 24 12 24Z"/>
+      <path fill="#FBBC05" d="M5.3 14.3c-.2-.7-.4-1.5-.4-2.3s.1-1.6.4-2.3V6.6H1.3C.5 8.2 0 10.1 0 12s.5 3.8 1.3 5.4l4-3.1Z"/>
+      <path fill="#EA4335" d="M12 4.7c1.8 0 3.4.6 4.6 1.8l3.5-3.5C18 1.1 15.2 0 12 0 7.3 0 3.3 2.6 1.3 6.6l4 3.1c.9-2.9 3.6-5 6.7-5Z"/>
+    </svg>`,
+    shield: `<svg class="pay-shield" viewBox="0 0 16 16" width="12" height="12" aria-hidden="true">
+      <path d="M8 1.5 13 3.6v4.1c0 3.2-2.1 5.8-5 6.8-2.9-1-5-3.6-5-6.8V3.6L8 1.5Z" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>
+      <path d="M5.6 8.1l1.7 1.7 3.2-3.4" fill="none" stroke="var(--ok)" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+    </svg>`,
+  };
+
+  function renderVelocityBadgeInner(insight) {
+    const ins = insight || {};
+    const tier = ins.tier && VELOCITY_MASCOT_SVGS[ins.tier] ? ins.tier : 'sprout';
+    const svg = VELOCITY_MASCOT_SVGS[tier];
+    const label = String(ins.velocityLabel || '0/h');
+    return `${svg}<span class="xguru-vel-num">${esc(label)}</span>`;
+  }
+
+  function fmtPopoverDateTime(ms, isEn, ageMs, tz) {
+    if (!Number.isFinite(ms) || ms <= 0) return { text: '', full: '', isRelative: false };
+    const zone = tz || CUR_TZ;
+    const full = (!tz && !TZ)
+      ? (() => {
+        const d = new Date(ms);
+        const pad = (n) => String(n).padStart(2, '0');
+        return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+      })()
+      : (tz && TZ && typeof TZ.fmtFull === 'function'
+        ? TZ.fmtFull(ms, zone)
+        : (() => {
+          const d = new Date(ms);
+          const pad = (n) => String(n).padStart(2, '0');
+          return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+        })());
+    const elapsedMs = Number.isFinite(ageMs) ? Math.max(0, ageMs) : Math.max(0, Date.now() - ms);
+    const elapsedSec = Math.floor(elapsedMs / 1000);
+    if (elapsedSec >= 86400) return { text: full, full, isRelative: false };
+    let text;
+    if (elapsedSec < 10) text = isEn ? 'Just now' : '刚刚';
+    else if (elapsedSec < 60) text = isEn ? `${elapsedSec}s ago` : `${elapsedSec}秒前`;
+    else if (elapsedSec < 3600) {
+      const m = Math.floor(elapsedSec / 60);
+      text = isEn ? `${m}m ago` : `${m}分钟前`;
+    } else {
+      const h = Math.floor(elapsedSec / 3600);
+      text = isEn ? `${h}h ago` : `${h}小时前`;
+    }
+    return { text, full, isRelative: true };
+  }
+
+  function renderVelocityPopover(tweet, insight, lang, tz) {
+    const ins = insight || {};
+    const tw = tweet || {};
+    const isEn = lang ? String(lang).toLowerCase().startsWith('en') : LANG === 'en';
+    const txt = (zh, en) => (isEn ? en : zh);
+    const tier = ins.tier && VELOCITY_MASCOT_SVGS[ins.tier] ? ins.tier : 'sprout';
+    const tierNames = {
+      sprout: txt('刚发芽', 'Sprout'),
+      surging: txt('起量中', 'Trending'),
+      viral: txt('核爆级', 'Viral'),
+    };
+    const svg = VELOCITY_MASCOT_SVGS[tier];
+    const score = Math.max(0, Math.min(100, Math.round(Number(ins.score) || 0)));
+    const views = Number.isFinite(Number(ins.views)) ? Number(ins.views) : (Number(tw.views) || 0);
+    const likes = Number.isFinite(Number(ins.likes)) ? Number(ins.likes) : (Number(tw.likes) || 0);
+    const retweets = Number.isFinite(Number(ins.retweets)) ? Number(ins.retweets) : (Number(tw.retweets) || 0);
+    const replies = Number.isFinite(Number(ins.replies)) ? Number(ins.replies) : (Number(tw.replies) || 0);
+    const bookmarks = Number.isFinite(Number(ins.bookmarks)) ? Number(ins.bookmarks) : (Number(tw.bookmarks) || 0);
+    const engPct = `${((Number(ins.engRate) || 0) * 100).toFixed(1)}%`;
+    const createdAt = Number(ins.createdAt || tw.createdAt) || 0;
+    const posted = fmtPopoverDateTime(createdAt, isEn, ins.ageMs, tz);
+    const timeText = posted.text || txt('实时本地估算', 'Live local metrics');
+    const timeHtml = posted.isRelative
+      ? `<span class="xguru-vp-time-wrap is-rel" data-tip="${esc(posted.full)}" aria-label="${esc(posted.full)}"><span class="xguru-vp-time">${esc(timeText)}</span></span>`
+      : `<span class="xguru-vp-time-wrap"><span class="xguru-vp-time"${posted.full ? ` title="${esc(posted.full)}"` : ''}>${esc(timeText)}</span></span>`;
+
+    const cells = [
+      [txt('曝光', 'Views'), fmtCount(views)],
+      [txt('点赞', 'Likes'), fmtCount(likes)],
+      [txt('转发', 'Reposts'), fmtCount(retweets)],
+      [txt('回复', 'Replies'), fmtCount(replies)],
+      [txt('收藏', 'Bookmarks'), fmtCount(bookmarks)],
+      [txt('互动率', 'Eng. Rate'), engPct],
+    ];
+    const gridHtml = cells.map(([k, v]) => `<div class="xguru-vp-cell"><span class="xguru-vp-k">${esc(k)}</span><b class="xguru-vp-v">${esc(v)}</b></div>`).join('');
+
+    return `<div class="xguru-vp-card t-${esc(tier)}">
+      <div class="xguru-vp-head">
+        <span class="xguru-vp-mascot">${svg}</span>
+        <div class="xguru-vp-main">
+          <div class="xguru-vp-vel-row">
+            <b class="xguru-vp-vel">${esc(ins.velocityLabel || '0/h')}</b>
+            <span class="xguru-vp-tier">${esc(tierNames[tier])}</span>
+          </div>
+          <div class="xguru-vp-mood">${esc(ins.tierMood || '')}</div>
+        </div>
+      </div>
+      <div class="xguru-vp-score-card">
+        <div class="xguru-vp-score-top">
+          <span>${esc(txt('爆款势能', 'Viral Score'))}</span>
+          <b>${score}/100</b>
+        </div>
+        <div class="xguru-vp-bar"><i style="width:${score}%"></i></div>
+        ${ins.attribution ? `<div class="xguru-vp-attr">${esc(ins.attribution)}</div>` : ''}
+      </div>
+      <div class="xguru-vp-grid">${gridHtml}</div>
+      <div class="xguru-vp-foot">
+        ${timeHtml}
+        <button type="button" class="xguru-vp-btn" data-act="vel-breakdown">✦ ${esc(txt('拆解这条', 'Breakdown'))}</button>
+      </div>
+    </div>`;
+  }
 
   function renderSkeleton() {
     return `<div class="skel-overlay" aria-label="${L('正在同步数据', 'Syncing data')}">
@@ -935,38 +1472,434 @@
     </svg>`,
   };
 
+  function renderProPanel(m, ui) {
+    const s = m.settings || {};
+    const active = !!s.proActive;
+    const pricingHref = L('https://xguru.org/zh/pricing/', 'https://xguru.org/pricing/');
+    const accountHref = L('https://xguru.org/zh/account/', 'https://xguru.org/account/');
+    const planRaw = String(s.proPlan || 'pro').toUpperCase();
+    const endLabel = s.proPeriodEnd
+      ? (TZ && typeof TZ.dayKey === 'function' ? TZ.dayKey(Date.parse(s.proPeriodEnd), m.tz || CUR_TZ) : new Date(s.proPeriodEnd).toISOString().slice(0, 10))
+      : '';
+    const syncedLabel = s.proSyncedAt ? fmtAgo(Date.parse(s.proSyncedAt), m.now) : L('尚未备份', 'Not synced yet');
+    const proNote = (ui && ui.proNote) ? String(ui.proNote) : '';
+    const proErr = !!(ui && ui.proErr);
+
+    const perks = [
+      {
+        ic: PRO_PERK_SPIRITS.cloud,
+        title: L('跨设备云同步', 'Cloud Sync'),
+        desc: L('对标库与风格卡一键云备份', 'Sync watchlists & style cards'),
+      },
+      {
+        ic: PRO_PERK_SPIRITS.ai,
+        title: L('官方 AI 写作额度', 'Hosted AI Quota'),
+        desc: L('每日 100 次稳定出稿，免配 Key', '100 drafts/day, zero key setup'),
+      },
+      {
+        ic: PRO_PERK_SPIRITS.packs,
+        title: L('精选博主分身包', 'Curated Persona Packs'),
+        desc: L('解锁官方分身包并支持持续更新', 'Official packs & priority updates'),
+      },
+    ];
+
+    const payBadgesHtml = LANG === 'en'
+      ? `<span class="pro-pay-badge is-logo-only" data-pay="visa" role="listitem" title="Visa" aria-label="Visa">${PRO_PAY_LOGOS.visa}</span>
+         <span class="pro-pay-badge is-logo-only" data-pay="mastercard" role="listitem" title="Mastercard" aria-label="Mastercard">${PRO_PAY_LOGOS.mastercard}</span>
+         <span class="pro-pay-badge" data-pay="apple-pay" role="listitem" title="Apple Pay" aria-label="Apple Pay">${PRO_PAY_LOGOS.apple}<span class="pro-pay-lbl">Pay</span></span>
+         <span class="pro-pay-badge" data-pay="google-pay" role="listitem" title="Google Pay" aria-label="Google Pay">${PRO_PAY_LOGOS.google}<span class="pro-pay-lbl">Pay</span></span>`
+      : `<span class="pro-pay-badge" data-pay="alipay" role="listitem" title="支付宝">${PRO_PAY_LOGOS.alipay}<span class="pro-pay-lbl">支付宝</span></span>
+         <span class="pro-pay-badge" data-pay="wechat" role="listitem" title="微信支付">${PRO_PAY_LOGOS.wechat}<span class="pro-pay-lbl">微信</span></span>
+         <span class="pro-pay-badge" data-pay="card" role="listitem" title="银行卡">${PRO_PAY_LOGOS.card}<span class="pro-pay-lbl">银行卡</span></span>`;
+
+    const monthlyHref = `${pricingHref}?plan=monthly&checkout=1&source=extension`;
+    const yearlyHref = `${pricingHref}?plan=yearly&checkout=1&source=extension`;
+    const quarterlyHref = `${pricingHref}?plan=quarterly&checkout=1&source=extension`;
+
+    const plansHtml = active ? '' : `<div class="pro-plans">
+      <div class="pro-tiers">
+        <a class="pro-tier" data-tier="monthly" href="${esc(monthlyHref)}" target="_blank" rel="noopener">
+          <span class="pro-tier-name">${L('月度', 'Monthly')}</span>
+          <span class="pro-tier-price">$9.99</span>
+          <span class="pro-tier-sub">${L('/月 · 灵活', '/mo')}</span>
+        </a>
+        <a class="pro-tier is-featured" data-tier="yearly" href="${esc(yearlyHref)}" target="_blank" rel="noopener">
+          <span class="pro-tier-badge">${L('最推荐 · 省2月', 'Best · Save 17%')}</span>
+          <span class="pro-tier-name">${L('年度 Pro', 'Yearly')}</span>
+          <span class="pro-tier-price">$99.99</span>
+          <span class="pro-tier-save">${L('$8.33/月', '$8.33/mo')}</span>
+          <span class="pro-tier-cta">${L('立即开通', 'Get Pro')}</span>
+        </a>
+        <a class="pro-tier" data-tier="quarterly" href="${esc(quarterlyHref)}" target="_blank" rel="noopener">
+          <span class="pro-tier-name">${L('季度', 'Quarterly')}</span>
+          <span class="pro-tier-price">$27.99</span>
+          <span class="pro-tier-sub">${L('$9.33/月', '$9.33/mo')}</span>
+        </a>
+      </div>
+      <div class="pro-trust">
+        <div class="pro-pay-row" role="list" aria-label="${L('支持的支付方式', 'Supported payment methods')}">${payBadgesHtml}</div>
+        <div class="pro-refund">${PRO_PAY_LOGOS.shield}<span>${L('7 天无理由退款', '7-day refund guarantee')}</span></div>
+      </div>
+    </div>`;
+
+    const activeActionHtml = active
+      ? `<div class="pro-card is-active" data-pro-card="active">
+          <div class="pro-head">
+            <div class="pro-title-row">
+              <span class="pro-badge on">${PRO_MASCOT_MINI_SVG}<span>XGuru Pro · ${esc(planRaw)}</span></span>
+              <span class="pro-meta">${esc(s.proEmail || '')}${endLabel ? ` · ${L('有效期至', 'Until')} ${esc(endLabel)}` : ''}</span>
+            </div>
+            <button type="button" class="pro-link-btn" data-act="pro-disconnect">${L('断开', 'Disconnect')}</button>
+          </div>
+          <div class="pro-sub">${ui && ui.proSyncing ? L('☁ 正在自动云同步…', '☁ Auto-syncing to cloud…') : (s.proSyncedAt ? L(`☁ 已自动云同步（${syncedLabel}）· 对标库与风格卡`, `☁ Auto cloud-synced (${syncedLabel})`) : L('☁ 自动云同步已开启 · 改动后将自动备份', '☁ Auto cloud sync on · backs up changes automatically'))}</div>
+          <div class="pro-acts">
+            <button type="button" class="pro-btn pri" data-act="pro-sync-push" ${ui && ui.proBusy ? 'disabled' : ''}>${L('云端备份', 'Backup Sync')}</button>
+            <button type="button" class="pro-btn" data-act="pro-sync-pull" ${ui && ui.proBusy ? 'disabled' : ''}>${L('云端恢复', 'Restore')}</button>
+            <button type="button" class="pro-btn" data-act="pro-open-packs">✦ ${L('官方分身包', 'Official Packs')}</button>
+            <a class="pro-btn" href="${esc(accountHref)}" target="_blank" rel="noopener">${L('管理订阅 ↗', 'Billing ↗')}</a>
+          </div>
+          ${proNote ? `<div class="pro-note${proErr ? ' err' : ''}">${esc(proNote)}</div>` : ''}
+        </div>`
+      : '';
+
+    return `<div class="pro-panel" data-pro-panel="1">
+      <div class="set-head pro-nav-head">
+        <button type="button" class="back-btn" data-act="pro-back">${ICONS.back}<span>${L('返回', 'Back')}</span></button>
+        <span class="pro-badge${active ? ' on' : ''}">${active ? `XGuru Pro · ${esc(planRaw)}` : L('Free · 本地永久免费', 'Free · Local Forever')}</span>
+      </div>
+      <div class="pro-hero">
+        <div class="pro-hero-mascot" aria-hidden="true">
+          <span class="pro-hero-glow"></span>
+          ${PRO_MASCOT_SVG}
+        </div>
+        <div class="pro-hero-title">${active ? L('XGuru Pro 会员已激活', 'XGuru Pro Active') : L('开通 XGuru 会员', 'Unlock XGuru Pro')}</div>
+        <p class="pro-hero-sub">${L('本地永久免费 · 升级解锁云端与 AI 额度', 'Local stays free forever · Cloud & hosted AI')}</p>
+      </div>
+      <div class="pro-perks">
+        ${perks.map((p) => `<div class="pro-perk">
+          <span class="pro-perk-spirit" aria-hidden="true">${p.ic}</span>
+          <div class="pro-perk-body">
+            <b>${esc(p.title)}</b>
+            <span>${esc(p.desc)}</span>
+          </div>
+        </div>`).join('')}
+      </div>
+      ${plansHtml}
+      ${activeActionHtml}
+    </div>`;
+  }
+
+  function renderProCloudStrip(m, ui) {
+    const s = (m && m.settings) || {};
+    if (!s.proActive) return '';
+    const syncing = !!(ui && ui.proSyncing);
+    const cloudIcon = '<svg class="pro-cloud-ic" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M17.5 19H7a4.5 4.5 0 0 1-.4-8.98A6 6 0 0 1 18.2 8.2 4 4 0 0 1 17.5 19Z"/></svg>';
+    let txt = '';
+    if (syncing) {
+      txt = L('正在自动云同步…', 'Auto-syncing to cloud…');
+    } else if (s.proSyncedAt) {
+      const ago = fmtAgo(Date.parse(s.proSyncedAt), m.now);
+      txt = L(`已自动云同步（${ago}）`, `Auto cloud-synced (${ago})`);
+    } else {
+      txt = L('自动云同步已就绪', 'Auto cloud sync ready');
+    }
+    return `<button type="button" class="pro-cloud-strip${syncing ? ' is-syncing' : ''}" data-act="pro-panel" title="${L('查看云端备份与 Pro 权益', 'View cloud backup & Pro benefits')}">${cloudIcon}<span class="pro-cloud-txt">${esc(txt)}</span><span class="pro-cloud-tag">Pro</span></button>`;
+  }
+
+  function renderProFoot(m, ui) {
+    const s = (m && m.settings) || {};
+    if (s.proActive) return '';
+    const proNote = (ui && ui.proNote) ? String(ui.proNote) : '';
+    const proErr = !!(ui && ui.proErr);
+    return `<div class="pro-activate-box pro-foot-pinned">
+      <div class="pro-sub">${L('已订阅？输入 Pro Token 立即激活', 'Already Pro? Paste your token to activate')}</div>
+      <div class="pro-token-row">
+        <input type="password" class="set-inp pro-tok-inp" data-pro-token-inp="1" value="" placeholder="${L('粘贴 Pro Token (xgp_...)', 'Paste Pro Token (xgp_...)')}">
+        <button type="button" class="pro-btn pri" data-act="pro-connect" ${ui && ui.proBusy ? 'disabled' : ''}>${ui && ui.proBusy ? L('激活中…', 'Activating…') : L('激活', 'Activate')}</button>
+      </div>
+      ${proNote ? `<div class="pro-note${proErr ? ' err' : ''}">${esc(proNote)}</div>` : ''}
+    </div>`;
+  }
+
+  const FLAG_SVGS = {
+    CN: '<svg class="tz-flag" viewBox="0 0 24 24" aria-hidden="true"><rect width="24" height="24" fill="#DE2910"/><polygon points="6,4.2 6.8,6.6 9.3,6.6 7.3,8.1 8.1,10.5 6,9 3.9,10.5 4.7,8.1 2.7,6.6 5.2,6.6" fill="#FFDE00"/><circle cx="10.8" cy="4.2" r=".95" fill="#FFDE00"/><circle cx="12.2" cy="6.2" r=".95" fill="#FFDE00"/><circle cx="12.2" cy="8.7" r=".95" fill="#FFDE00"/><circle cx="10.8" cy="10.7" r=".95" fill="#FFDE00"/></svg>',
+    US: '<svg class="tz-flag" viewBox="0 0 24 24" aria-hidden="true"><rect width="24" height="24" fill="#B22234"/><path d="M0 3h24v2H0zm0 4h24v2H0zm0 4h24v2H0zm0 4h24v2H0zm0 4h24v2H0z" fill="#fff"/><rect width="12" height="13" fill="#3C3B6E"/><circle cx="3" cy="3" r=".9" fill="#fff"/><circle cx="6.2" cy="3" r=".9" fill="#fff"/><circle cx="9.4" cy="3" r=".9" fill="#fff"/><circle cx="4.6" cy="5.5" r=".9" fill="#fff"/><circle cx="7.8" cy="5.5" r=".9" fill="#fff"/><circle cx="3" cy="8" r=".9" fill="#fff"/><circle cx="6.2" cy="8" r=".9" fill="#fff"/><circle cx="9.4" cy="8" r=".9" fill="#fff"/><circle cx="4.6" cy="10.5" r=".9" fill="#fff"/><circle cx="7.8" cy="10.5" r=".9" fill="#fff"/></svg>',
+    GB: '<svg class="tz-flag" viewBox="0 0 24 24" aria-hidden="true"><rect width="24" height="24" fill="#012169"/><path d="M0 0L24 24M24 0L0 24" stroke="#fff" stroke-width="4.2"/><path d="M0 0L24 24M24 0L0 24" stroke="#C8102E" stroke-width="2"/><path d="M12 0v24M0 12h24" stroke="#fff" stroke-width="6.5"/><path d="M12 0v24M0 12h24" stroke="#C8102E" stroke-width="3.8"/></svg>',
+    EU: '<svg class="tz-flag" viewBox="0 0 24 24" aria-hidden="true"><rect width="24" height="24" fill="#003399"/><circle cx="12" cy="5" r="1.1" fill="#FFCC00"/><circle cx="15.5" cy="5.9" r="1.1" fill="#FFCC00"/><circle cx="18.1" cy="8.5" r="1.1" fill="#FFCC00"/><circle cx="19" cy="12" r="1.1" fill="#FFCC00"/><circle cx="18.1" cy="15.5" r="1.1" fill="#FFCC00"/><circle cx="15.5" cy="18.1" r="1.1" fill="#FFCC00"/><circle cx="12" cy="19" r="1.1" fill="#FFCC00"/><circle cx="8.5" cy="18.1" r="1.1" fill="#FFCC00"/><circle cx="5.9" cy="15.5" r="1.1" fill="#FFCC00"/><circle cx="5" cy="12" r="1.1" fill="#FFCC00"/><circle cx="5.9" cy="8.5" r="1.1" fill="#FFCC00"/><circle cx="8.5" cy="5.9" r="1.1" fill="#FFCC00"/></svg>',
+    JP: '<svg class="tz-flag" viewBox="0 0 24 24" aria-hidden="true"><rect width="24" height="24" fill="#fff"/><circle cx="12" cy="12" r="6" fill="#BC002D"/></svg>',
+    KR: '<svg class="tz-flag" viewBox="0 0 24 24" aria-hidden="true"><rect width="24" height="24" fill="#fff"/><path d="M12 7.2a4.8 4.8 0 0 1 0 9.6 2.4 2.4 0 0 1 0-4.8 2.4 2.4 0 0 0 0-4.8z" fill="#CD2E3A"/><path d="M12 16.8a4.8 4.8 0 0 1 0-9.6 2.4 2.4 0 0 0 0 4.8 2.4 2.4 0 0 1 0 4.8z" fill="#0047A0"/><path d="M4.2 7.2l2.4-2.4M5.4 8.4l2.4-2.4M17.4 4.8l2.4 2.4M16.2 6l2.4 2.4M4.2 16.8l2.4 2.4M5.4 15.6l2.4 2.4M17.4 19.2l2.4-2.4M16.2 18l2.4-2.4" stroke="#111" stroke-width="1.2" stroke-linecap="round"/></svg>',
+    SG: '<svg class="tz-flag" viewBox="0 0 24 24" aria-hidden="true"><rect width="24" height="12" fill="#EF3340"/><rect y="12" width="24" height="12" fill="#fff"/><circle cx="7.8" cy="6.2" r="3.4" fill="#fff"/><circle cx="9.2" cy="6.2" r="2.8" fill="#EF3340"/><circle cx="9.6" cy="4.3" r=".7" fill="#fff"/><circle cx="11.4" cy="5.5" r=".7" fill="#fff"/><circle cx="10.8" cy="7.6" r=".7" fill="#fff"/><circle cx="8.6" cy="7.6" r=".7" fill="#fff"/><circle cx="8.1" cy="5.5" r=".7" fill="#fff"/></svg>',
+    HK: '<svg class="tz-flag" viewBox="0 0 24 24" aria-hidden="true"><rect width="24" height="24" fill="#DE2910"/><g fill="#fff" transform="translate(12 12)"><ellipse cx="0" cy="-4.6" rx="1.6" ry="3.3"/><ellipse cx="0" cy="-4.6" rx="1.6" ry="3.3" transform="rotate(72)"/><ellipse cx="0" cy="-4.6" rx="1.6" ry="3.3" transform="rotate(144)"/><ellipse cx="0" cy="-4.6" rx="1.6" ry="3.3" transform="rotate(216)"/><ellipse cx="0" cy="-4.6" rx="1.6" ry="3.3" transform="rotate(288)"/></g></svg>',
+    TW: '<svg class="tz-flag" viewBox="0 0 24 24" aria-hidden="true"><rect width="24" height="24" fill="#FE0000"/><rect width="12.5" height="12.5" fill="#000095"/><circle cx="6.4" cy="6.4" r="3.3" fill="#fff"/><circle cx="6.4" cy="6.4" r="2.1" fill="#000095"/><circle cx="6.4" cy="6.4" r="1.5" fill="#fff"/></svg>',
+    AU: '<svg class="tz-flag" viewBox="0 0 24 24" aria-hidden="true"><rect width="24" height="24" fill="#00008B"/><rect width="11.5" height="11" fill="#012169"/><path d="M0 0l11.5 11M11.5 0L0 11" stroke="#fff" stroke-width="2.2"/><path d="M5.75 0v11M0 5.5h11.5" stroke="#fff" stroke-width="3.2"/><path d="M5.75 0v11M0 5.5h11.5" stroke="#E4002B" stroke-width="1.8"/><circle cx="6" cy="17.5" r="1.9" fill="#fff"/><circle cx="17.5" cy="6.5" r="1.2" fill="#fff"/><circle cx="20" cy="11.5" r="1.2" fill="#fff"/><circle cx="17" cy="14" r="1.2" fill="#fff"/><circle cx="18" cy="19" r="1.3" fill="#fff"/></svg>',
+    AE: '<svg class="tz-flag" viewBox="0 0 24 24" aria-hidden="true"><rect x="6.5" width="17.5" height="8" fill="#00732F"/><rect x="6.5" y="8" width="17.5" height="8" fill="#fff"/><rect x="6.5" y="16" width="17.5" height="8" fill="#111"/><rect width="7" height="24" fill="#FF0000"/></svg>',
+    IN: '<svg class="tz-flag" viewBox="0 0 24 24" aria-hidden="true"><rect width="24" height="8" fill="#FF9933"/><rect y="8" width="24" height="8" fill="#fff"/><rect y="16" width="24" height="8" fill="#138808"/><circle cx="12" cy="12" r="2.7" fill="none" stroke="#000080" stroke-width="1.3"/><circle cx="12" cy="12" r=".9" fill="#000080"/></svg>',
+    CA: '<svg class="tz-flag" viewBox="0 0 24 24" aria-hidden="true"><rect width="6" height="24" fill="#FF0000"/><rect x="6" width="12" height="24" fill="#fff"/><rect x="18" width="6" height="24" fill="#FF0000"/><path d="M12 6.5l1.3 2.8 2.4-.7-.7 2.2 2 .9-1.5 1.3.4 1.6-3.1-.5V17h-1.6v-2.9l-3.1.5.4-1.6L7 11.7l2-.9-.7-2.2 2.4.7z" fill="#FF0000"/></svg>',
+    BR: '<svg class="tz-flag" viewBox="0 0 24 24" aria-hidden="true"><rect width="24" height="24" fill="#009B3A"/><polygon points="12,3.5 21,12 12,20.5 3,12" fill="#FEDF00"/><circle cx="12" cy="12" r="4.3" fill="#002776"/><path d="M8.1 11.2c2.4-.9 5.5-.3 7.8 1.5" fill="none" stroke="#fff" stroke-width="1.1"/></svg>',
+    UTC: '<svg class="tz-flag" viewBox="0 0 24 24" aria-hidden="true"><rect width="24" height="24" fill="#1d9bf0"/><circle cx="12" cy="12" r="7.2" fill="none" stroke="#fff" stroke-width="1.5"/><ellipse cx="12" cy="12" rx="3.4" ry="7.2" fill="none" stroke="#fff" stroke-width="1.3"/><path d="M4.8 12h14.4M6.5 8.5h11M6.5 15.5h11" fill="none" stroke="#fff" stroke-width="1.2"/></svg>',
+  };
+
+  function flagIconHtml(flagCode) {
+    const svg = FLAG_SVGS[flagCode] || FLAG_SVGS.UTC;
+    return `<span class="tz-flag-wrap" aria-hidden="true">${svg}</span>`;
+  }
+
+  function formatResetAt(resetAtMs, tz) {
+    if (!Number.isFinite(resetAtMs) || resetAtMs <= 0) return '';
+    const zone = tz || CUR_TZ;
+    const dStr = todayStr(resetAtMs, zone);
+    const hm = TZ && typeof TZ.fmtHM === 'function' ? TZ.fmtHM(resetAtMs, zone) : fmtTimeHM(resetAtMs, null, zone);
+    return `${fmtDay(dStr)} ${hm}`;
+  }
+
+  function renderGrokQuotaBoxInner(m, ui) {
+    const busy = !!(ui && ui.grokQuotaBusy);
+    const q = m && m.grokQuota && Number.isFinite(Number(m.grokQuota.remainingPct)) ? m.grokQuota : null;
+    if (q) {
+      const rem = Math.max(0, Math.min(100, Math.round(Number(q.remainingPct))));
+      const resetStr = formatResetAt(Number(q.resetAtMs), m.tz);
+      const stateCls = rem === 0 ? ' is-empty' : (rem <= 15 ? ' is-low' : (rem <= 30 ? ' is-warn' : ''));
+      const leftLabel = L(`本周剩余 <b>${rem}%</b>`, `<b>${rem}%</b> left this week`);
+      const resetLabel = resetStr ? L(`${resetStr} 重置`, `Resets ${resetStr}`) : L('每周自动重置', 'Resets weekly');
+      const warnNote = rem === 0
+        ? `<div class="set-gq-hint is-low">${L('本周额度已用尽，建议切 Pro 云端或自定义 API', 'Weekly quota used up — switch to Pro Cloud or Custom API')}</div>`
+        : (rem <= 15
+          ? `<div class="set-gq-hint is-low">${L('余量偏低，可随时切换 Pro 云端或自定义 API', 'Running low — switch to Pro Cloud or Custom API anytime')}</div>`
+          : '');
+      return `<div class="set-gq-top">
+          <span class="set-gq-left">${leftLabel}</span>
+          <span class="set-gq-right">
+            <span class="set-gq-reset">${esc(resetLabel)}</span>
+            <button type="button" class="set-gq-refresh${busy ? ' is-busy' : ''}" data-act="refresh-grok-quota"${busy ? ' disabled' : ''} title="${L('刷新额度', 'Refresh quota')}" aria-label="${L('刷新额度', 'Refresh quota')}">↻</button>
+          </span>
+        </div>
+        <div class="set-gq-bar${stateCls}" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${rem}"><i style="width:${rem}%"></i></div>
+        ${warnNote}`;
+    }
+    if (busy) {
+      return `<div class="set-gq-empty"><span>${L('正在读取本周额度…', 'Checking weekly quota…')}</span></div>`;
+    }
+    return `<div class="set-gq-empty">
+      <span>${L('暂未读取到本周额度，可正常使用免费额度', 'Weekly quota unavailable — free usage still works')}</span>
+      <button type="button" class="link-btn" data-act="refresh-grok-quota">${L('刷新', 'Retry')}</button>
+    </div>`;
+  }
+
+  function renderCopilotGrokQuotaNotice(m) {
+    if (!m || !m.settings) return '';
+    const provider = m.settings.aiProvider === 'openai-compatible'
+      ? 'openai-compatible'
+      : (m.settings.aiProvider === 'xguru-pro' ? 'xguru-pro' : 'x-grok');
+    if (provider !== 'x-grok') return '';
+    const q = m.grokQuota;
+    if (!q || !Number.isFinite(Number(q.remainingPct))) return '';
+    const rem = Math.max(0, Math.min(100, Math.round(Number(q.remainingPct))));
+    if (rem > 15) return '';
+    if (q.resetAtMs && Number.isFinite(Number(q.resetAtMs)) && Number(q.resetAtMs) <= m.now) return '';
+    const resetStr = formatResetAt(Number(q.resetAtMs), m.tz);
+    const resetPart = resetStr ? L(`（${resetStr} 重置）`, ` (resets ${resetStr})`) : '';
+    const text = rem === 0
+      ? L(`Grok 本周额度已用尽${resetPart}`, `Grok weekly quota used up${resetPart}`)
+      : L(`Grok 本周仅剩 ${rem}%${resetPart}`, `Grok ${rem}% left this week${resetPart}`);
+    return `<div class="cp-quota-warn${rem === 0 ? ' is-empty' : ''}" data-copilot-quota-warn="1">
+      <span class="cp-quota-txt">${esc(text)}</span>
+      <button type="button" class="cp-quota-act" data-act="copilot-open-ai-settings">${L('切换模型', 'Switch AI')}</button>
+    </div>`;
+  }
+
+  function renderTimezonePicker(settingVal, lang, now) {
+    const curVal = (typeof settingVal === 'string' && settingVal.trim() && settingVal.trim() !== 'auto' && TZ && TZ.isValidTimezone(settingVal.trim()))
+      ? settingVal.trim()
+      : 'auto';
+    const isAuto = curVal === 'auto';
+    const autoId = TZ ? TZ.defaultTimezoneForBrowser(undefined, lang) : (lang === 'en' ? 'America/New_York' : 'Asia/Shanghai');
+    const getMeta = (id) => (TZ && typeof TZ.getOptionMeta === 'function'
+      ? TZ.getOptionMeta(id, lang, now)
+      : { id, flag: 'UTC', city: id, region: '', offset: 'UTC', searchText: id.toLowerCase() });
+
+    const activeMeta = getMeta(isAuto ? autoId : curVal);
+    const autoMeta = getMeta(autoId);
+    const presets = TZ && Array.isArray(TZ.TIMEZONE_OPTIONS) ? TZ.TIMEZONE_OPTIONS.slice() : [];
+    if (!isAuto && !presets.some((p) => p.id === curVal)) {
+      presets.unshift({ id: curVal });
+    }
+
+    const renderRow = (val, meta, selected, rowAuto) => {
+      const tag = rowAuto ? `<span class="tz-tag">${L('默认', 'Auto')}</span>` : (meta.region ? `<span class="tz-reg">${esc(meta.region)}</span>` : '');
+      return `<button type="button" class="tz-opt${selected ? ' on' : ''}" role="option" aria-selected="${selected ? 'true' : 'false'}" data-act="tz-pick" data-v="${esc(val)}" data-tz-id="${esc(meta.id)}" data-tz-flag="${esc(meta.flag)}" data-tz-city="${esc(meta.city)}" data-tz-reg="${esc(meta.region)}" data-tz-off="${esc(meta.offset)}" data-tz-is-auto="${rowAuto ? '1' : '0'}">
+        ${flagIconHtml(meta.flag)}
+        <span class="tz-opt-main">
+          <span class="tz-opt-city">${esc(meta.city)}</span>
+          ${tag}
+        </span>
+        <span class="tz-offset">${esc(meta.offset)}</span>
+      </button>`;
+    };
+
+    const optionsHtml = [
+      renderRow('auto', autoMeta, isAuto, true),
+      ...presets.map((p) => renderRow(p.id, getMeta(p.id), !isAuto && curVal === p.id, false)),
+    ].join('');
+
+    const triggerSub = isAuto
+      ? `<span class="tz-tag">${L('默认', 'Auto')}</span>`
+      : (activeMeta.region ? `<span class="tz-reg">${esc(activeMeta.region)}</span>` : '');
+
+    return `<div class="tz-picker" data-set-select="timezone" data-val="${esc(curVal)}">
+      <button type="button" class="tz-trigger" data-act="tz-toggle" aria-haspopup="listbox" aria-expanded="false">
+        <span class="tz-trig-flag" data-tz-trig-flag="1">${flagIconHtml(activeMeta.flag)}</span>
+        <span class="tz-trig-main">
+          <span class="tz-trig-city" data-tz-trig-city="1">${esc(activeMeta.city)}</span>
+          <span class="tz-trig-sub" data-tz-trig-sub="1">${triggerSub}</span>
+        </span>
+        <span class="tz-offset" data-tz-trig-off="1">${esc(activeMeta.offset)}</span>
+        <svg class="tz-chev" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>
+      </button>
+      <div class="tz-pop hidden" data-tz-pop="1" role="listbox" aria-label="${L('选择时区', 'Select time zone')}">
+        <div class="tz-search-wrap">
+          <svg class="tz-search-ic" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="11" cy="11" r="7"/><path d="M21 21l-4.3-4.3"/></svg>
+          <input type="text" class="tz-search-inp" data-tz-search="1" placeholder="${L('搜索城市、地区或 UTC+8…', 'Search city, region, or UTC-5…')}" autocomplete="off" spellcheck="false">
+        </div>
+        <div class="tz-list" data-tz-list="1">
+          ${optionsHtml}
+          <div class="tz-empty hidden" data-tz-empty="1">${L('未找到匹配时区', 'No matching time zone')}</div>
+        </div>
+      </div>
+    </div>`;
+  }
+
   function renderSettings(m, ui) {
     const s = m.settings;
     const embedSidebar = s.embedSidebar !== false;
     const lang = s.lang === 'zh' || s.lang === 'en' ? s.lang : 'auto';
     const exportDone = !!(ui && ui.exportNote);
+    const setTab = (ui && ui.settingsTab === 'spirit') ? 'spirit' : 'general';
+    const autoPeekEnabled = s.copilotAutoPeek !== false;
+    const autoPeekMutedToday = autoPeekEnabled && !!m.copilotIsMuted;
+    const autoPeekOn = autoPeekEnabled && !autoPeekMutedToday;
+    const feedBtnOn = s.copilotFeedBtn !== false;
+    const velBadgeOn = s.feedVelocityBadge !== false;
+    const isLowFreq = s.copilotPeekFreq === 'low';
+    const muteUntilLabel = autoPeekMutedToday ? fmtMuteUntil(m.copilotMutedUntil, m.now) : '';
+    const autoPeekHintHtml = autoPeekMutedToday
+      ? `<span class="set-toggle-hint muted" data-peek-hint="1">${esc(L(`已免打扰至 ${muteUntilLabel}，开启后立即恢复`, `Muted until ${muteUntilLabel} — turn on to resume`))}</span>`
+      : (autoPeekOn
+        ? (isLowFreq
+          ? `<span class="set-toggle-hint" data-peek-hint="1">${L('已调低频次（每天最多 1 次，仅大爆点提醒）', 'Low frequency (max 1/day, major hits only)')}</span>`
+          : `<span class="set-toggle-hint" data-peek-hint="1">${L('发现高匹配热点时主动探头递稿', 'Pop up with drafts on matching hot posts')}</span>`)
+        : `<span class="set-toggle-hint" data-peek-hint="1">${L('已关闭自动弹出，仍可从热点或推文旁打开', 'Auto-pop off — still available from Hot or tweets')}</span>`);
+    const rgAutoEnabled = s.replyGuardAutoPeek !== false;
+    const rgMuted = rgAutoEnabled && !!m.replyGuardIsMuted;
+    const rgAutoOn = rgAutoEnabled && !rgMuted;
+    const isLowRgFreq = s.replyGuardPeekFreq === 'low';
+    const rgMuteLabel = rgMuted ? fmtMuteUntil(m.replyGuardMutedUntil, m.now) : '';
+    const rgHintHtml = rgMuted
+      ? `<span class="set-toggle-hint muted" data-rg-hint="1">${esc(L(`已免打扰至 ${rgMuteLabel}，开启后立即恢复`, `Paused until ${rgMuteLabel} — turn on to resume`))}</span>`
+      : (rgAutoOn
+        ? (isLowRgFreq
+          ? `<span class="set-toggle-hint" data-rg-hint="1">${L('已调低巡检频率（每天最多 1 批）', 'Low scan frequency (max 1 batch/day)')}</span>`
+          : `<span class="set-toggle-hint" data-rg-hint="1">${L('发现未回复新评论时批量起草并提醒审查', 'Scan unreplied comments & prepare batch drafts')}</span>`)
+        : `<span class="set-toggle-hint" data-rg-hint="1">${L('已关闭自动巡检，仍可从顶栏随时手动开启审查', 'Auto-scan off — still available from the header button')}</span>`);
     return `<div class="settings">
       <div class="set-head">
         <button type="button" class="back-btn" data-act="settings-back">${ICONS.back}<span>${L('返回', 'Back')}</span></button>
       </div>
-      <div class="set-group">
-        <div class="set-field">
-          <div class="set-lbl">${L('面板显示方式', 'Panel position')}</div>
-          <div class="mode-grid" data-set-mode="embedSidebar" data-val="${embedSidebar ? 'sidebar' : 'float'}">
-            <button type="button" class="mode-card${embedSidebar ? ' on' : ''}" data-act="set-mode" data-v="sidebar">
-              ${MODE_SVGS.sidebar}
-              <span class="mode-name">${L('嵌入右侧栏', 'In sidebar')}</span>
-              <span class="mode-desc">${L('融入页面，不遮挡内容', 'Blends in, never covers content')}</span>
-            </button>
-            <button type="button" class="mode-card${!embedSidebar ? ' on' : ''}" data-act="set-mode" data-v="float">
-              ${MODE_SVGS.float}
-              <span class="mode-name">${L('悬浮弹窗', 'Floating')}</span>
-              <span class="mode-desc">${L('右下角悬浮，自由拖动', 'Bottom-right, draggable')}</span>
-            </button>
+      <div class="set-tabs segs" role="tablist" aria-label="${L('设置分类', 'Settings category')}">
+        <button type="button" class="seg set-tab${setTab === 'general' ? ' on' : ''}" role="tab" aria-selected="${setTab === 'general' ? 'true' : 'false'}" data-act="settings-tab" data-v="general">${ICONS.tabGeneral}<span>${L('通用设置', 'General')}</span></button>
+        <button type="button" class="seg set-tab${setTab === 'spirit' ? ' on' : ''}" role="tab" aria-selected="${setTab === 'spirit' ? 'true' : 'false'}" data-act="settings-tab" data-v="spirit">${ICONS.sparkle}<span>${L('小精灵设置', 'AI Spirit')}</span></button>
+      </div>
+      <div class="set-pane${setTab === 'general' ? '' : ' hidden'}" data-set-pane="general">
+        <div class="set-group">
+          <div class="set-field">
+            <div class="set-lbl">${L('面板显示方式', 'Panel position')}</div>
+            <div class="mode-grid" data-set-mode="embedSidebar" data-val="${embedSidebar ? 'sidebar' : 'float'}">
+              <button type="button" class="mode-card${embedSidebar ? ' on' : ''}" data-act="set-mode" data-v="sidebar">
+                ${MODE_SVGS.sidebar}
+                <span class="mode-name">${L('嵌入右侧栏', 'In sidebar')}</span>
+                <span class="mode-desc">${L('融入页面，不遮挡内容', 'Blends in, never covers content')}</span>
+              </button>
+              <button type="button" class="mode-card${!embedSidebar ? ' on' : ''}" data-act="set-mode" data-v="float">
+                ${MODE_SVGS.float}
+                <span class="mode-name">${L('悬浮弹窗', 'Floating')}</span>
+                <span class="mode-desc">${L('右下角悬浮，自由拖动', 'Bottom-right, draggable')}</span>
+              </button>
+            </div>
+          </div>
+          <div class="set-field">
+            <div class="set-lbl">${L('语言', 'Language')}</div>
+            <div class="segs lang-segs" data-set-choice="lang" data-val="${esc(lang)}">
+              ${[['auto', L('跟随浏览器', 'Auto')], ['zh', '简体中文'], ['en', 'English']].map(([v, n]) => `<button type="button" class="seg${lang === v ? ' on' : ''}" data-act="set-choice" data-v="${v}">${n}</button>`).join('')}
+            </div>
+          </div>
+          <div class="set-field">
+            <div class="set-lbl">${L('统计时区', 'Time zone')}</div>
+            ${renderTimezonePicker(s.timezone, LANG, m.now)}
+            <div class="set-hint">${L('用于今日实时、发帖时段与每日重置', 'Used for today stats, posting hours & daily resets')}</div>
+          </div>
+          <div class="set-toggle-list set-gen-toggles">
+            <label class="set-toggle-row">
+              <div class="set-toggle-info">
+                <span class="set-toggle-title">${L('推文流速徽章', 'Tweet velocity badge')}</span>
+                <span class="set-toggle-hint">${L('在推文旁显示实时曝光流速与小精灵爆款拆解', 'Show live views/h badge & Spirit breakdown on tweets')}</span>
+              </div>
+              <span class="switch">
+                <input type="checkbox" data-set-bool="feedVelocityBadge"${velBadgeOn ? ' checked' : ''}>
+                <span class="slider"></span>
+              </span>
+            </label>
+            <div class="set-vel-stage" aria-hidden="true">
+              <div class="set-vel-mock">
+                <span class="set-vel-ava"></span>
+                <div class="set-vel-body">
+                  <div class="set-vel-head">
+                    <span class="set-vel-bar w-name"></span>
+                    <span class="set-vel-bar w-meta"></span>
+                    <span class="set-vel-slot">
+                      <span class="vel-pill vel-rising set-vel-live">${VELOCITY_MASCOT_SVGS.surging}<span class="xguru-vel-num">2.8k/h</span></span>
+                      <span class="set-vel-dots"><i></i><i></i><i></i></span>
+                    </span>
+                  </div>
+                  <div class="set-vel-lines">
+                    <span class="set-vel-bar w-l1"></span>
+                    <span class="set-vel-bar w-l2"></span>
+                  </div>
+                  <div class="set-vel-acts">
+                    <span class="set-vel-act"></span>
+                    <span class="set-vel-act"></span>
+                    <span class="set-vel-act"></span>
+                    <span class="set-vel-act"></span>
+                  </div>
+                </div>
+              </div>
+              <div class="set-vel-tiers">
+                <span class="vel-pill vel-calm">${VELOCITY_MASCOT_SVGS.sprout}<span class="xguru-vel-num">&lt;1k/h</span></span>
+                <span class="vel-pill vel-rising">${VELOCITY_MASCOT_SVGS.surging}<span class="xguru-vel-num">1k–10k/h</span></span>
+                <span class="vel-pill vel-hot">${VELOCITY_MASCOT_SVGS.viral}<span class="xguru-vel-num">10k+/h</span></span>
+              </div>
+            </div>
           </div>
         </div>
-        <div class="set-field">
-          <div class="set-lbl">${L('语言', 'Language')}</div>
-          <div class="segs lang-segs" data-set-choice="lang" data-val="${esc(lang)}">
-            ${[['auto', L('跟随浏览器', 'Auto')], ['zh', '简体中文'], ['en', 'English']].map(([v, n]) => `<button type="button" class="seg${lang === v ? ' on' : ''}" data-act="set-choice" data-v="${v}">${n}</button>`).join('')}
-          </div>
+        <div class="set-cards">
+          <button type="button" class="diag-card${exportDone ? ' done' : ''}" data-act="export-log">
+            <span class="diag-ic" aria-hidden="true">${ICONS.log}</span>
+            <span class="diag-txt">
+              <b>${L('导出日志', 'Export log')}</b>
+              <span>${exportDone ? esc(ui.exportNote) : L('仅含状态，不含隐私', 'No private data')}</span>
+            </span>
+            <span class="diag-go">${exportDone ? L('已导出 ✓', 'Exported ✓') : L('导出 JSON', 'Export JSON')}</span>
+          </button>
+          <a class="rate-card" href="${esc(reviewUrl())}" target="_blank" rel="noopener">
+            <span class="rate-stars" aria-hidden="true">★★★★★</span>
+            <span class="rate-txt">
+              <b>${L('给个五星好评', 'Leave a review')}</b>
+              <span>${L('支持作者持续更新', 'Support future updates')}</span>
+            </span>
+            <span class="rate-go">${L('去评价 →', 'Review →')}</span>
+          </a>
         </div>
-        <div class="set-field">
+      </div>
+      <div class="set-pane${setTab === 'spirit' ? '' : ' hidden'}" data-set-pane="spirit">
+        <div class="set-group">
           <div class="set-persona-box">
             <div class="set-persona-head">
               <span class="set-mascot" aria-hidden="true">${MASCOT_CLOUD_SVG}</span>
@@ -979,42 +1912,94 @@
             </div>
             <textarea class="set-textarea" rows="3" maxlength="2000" data-set-textarea="copilotPersona" placeholder="${L('例如：口语化短句、每段不超过 2 句、少用破折号、多讲实操细节、结尾加一句开放提问…', 'e.g. Short conversational sentences, max 2 lines per paragraph, concrete takeaways, end with a question…')}">${esc(s.copilotPersona || '')}</textarea>
           </div>
-          <div class="segs lang-segs" data-set-choice="aiProvider" data-val="${esc(s.aiProvider === 'openai-compatible' ? 'openai-compatible' : 'x-grok')}">
-            <button type="button" class="seg${s.aiProvider !== 'openai-compatible' ? ' on' : ''}" data-act="set-choice" data-v="x-grok">${L('X 内置 Grok（免 Key）', 'X Grok (no key)')}</button>
-            <button type="button" class="seg${s.aiProvider === 'openai-compatible' ? ' on' : ''}" data-act="set-choice" data-v="openai-compatible">${L('自定义 API', 'Custom API')}</button>
+          <div class="set-toggle-list">
+            <label class="set-toggle-row">
+              <div class="set-toggle-info">
+                <span class="set-toggle-title">${L('小精灵自动弹出', 'Auto-show Spirit')}</span>
+                ${autoPeekHintHtml}
+              </div>
+              <span class="switch">
+                <input type="checkbox" data-set-bool="copilotAutoPeek"${autoPeekOn ? ' checked' : ''}${autoPeekMutedToday ? ' data-was-muted="1"' : ''}>
+                <span class="slider"></span>
+              </span>
+            </label>
+            ${autoPeekOn && isLowFreq ? `<div class="set-freq-bar"><span>${L('当前为低打扰频率', 'Low-frequency mode active')}</span><button type="button" class="link-btn" data-act="set-peek-freq-normal">${L('恢复正常频率', 'Restore normal')}</button></div>` : ''}
+            <label class="set-toggle-row">
+              <div class="set-toggle-info">
+                <span class="set-toggle-title">${L('推文旁快捷入口', 'Tweet action buttons')}</span>
+                <span class="set-toggle-hint">${L('在推文和评论旁显示「帮我写稿 / 评价」', 'Show Draft / Reply buttons on tweets')}</span>
+              </div>
+              <span class="switch">
+                <input type="checkbox" data-set-bool="copilotFeedBtn"${feedBtnOn ? ' checked' : ''}>
+                <span class="slider"></span>
+              </span>
+            </label>
+            <div class="set-toggle-row">
+              <div class="set-toggle-info">
+                <div class="set-toggle-head">
+                  <span class="set-toggle-title">${L('评论区自动巡检', 'Auto-scan comments')}</span>
+                  <button type="button" class="set-more-link" data-act="rg-settings-open">${L('更多设置', 'More settings')}</button>
+                </div>
+                ${rgHintHtml}
+              </div>
+              <label class="switch">
+                <input type="checkbox" data-set-bool="replyGuardAutoPeek"${rgAutoOn ? ' checked' : ''}${rgMuted ? ' data-was-muted="1"' : ''}>
+                <span class="slider"></span>
+              </label>
+            </div>
+            ${rgAutoOn && isLowRgFreq ? `<div class="set-freq-bar"><span>${L('当前为低打扰巡检频率', 'Low-frequency patrol active')}</span><button type="button" class="link-btn" data-act="set-rg-freq-normal">${L('恢复正常频率', 'Restore normal')}</button></div>` : ''}
           </div>
-          <div class="set-api-box${s.aiProvider === 'openai-compatible' ? '' : ' hidden'}" data-api-box="1">
-            <input type="text" class="set-inp" data-set-str="aiBaseUrl" value="${esc(s.aiBaseUrl || '')}" placeholder="Base URL (https://api.deepseek.com/v1)">
-            <input type="text" class="set-inp" data-set-str="aiModel" value="${esc(s.aiModel || '')}" placeholder="${L('模型名（如 deepseek-chat）', 'Model (e.g. gpt-4o-mini)')}">
-            <input type="password" class="set-inp" data-set-aikey="1" value="${esc((ui && ui.aiKeyMasked) || '')}" placeholder="${L('API Key（仅存本机）', 'API Key (stored locally)')}">
+          <div class="set-field">
+            <div class="set-lbl-head">
+              <div class="set-lbl">${L('AI 模型 · 全局大脑', 'Global AI Brain')}</div>
+              <span class="set-lbl-sub">${L('写稿、拆解、公式与评论巡检共用', 'Shared by drafting, breakdowns & patrol')}</span>
+            </div>
+            <div class="ai-engine-grid" data-set-choice="aiProvider" data-val="${esc(s.aiProvider === 'openai-compatible' ? 'openai-compatible' : (s.aiProvider === 'xguru-pro' ? 'xguru-pro' : 'x-grok'))}">
+              <button type="button" class="ai-engine-card${s.aiProvider !== 'openai-compatible' && s.aiProvider !== 'xguru-pro' ? ' on' : ''}" data-act="set-choice" data-v="x-grok">
+                <span class="ai-eng-art" aria-hidden="true">${AI_ENGINE_SPIRITS.grok}</span>
+                <span class="ai-eng-name">X Grok</span>
+                <span class="ai-eng-sub is-free">${L('免费', 'Free')}</span>
+              </button>
+              <button type="button" class="ai-engine-card${s.aiProvider === 'xguru-pro' ? ' on' : ''}" data-act="set-choice" data-v="xguru-pro">
+                <span class="ai-eng-art" aria-hidden="true">${AI_ENGINE_SPIRITS.pro}</span>
+                <span class="ai-eng-name">${L('Pro 云端', 'Pro Cloud')}</span>
+                <span class="ai-eng-sub is-pro">${L('官方托管', 'Hosted')}</span>
+              </button>
+              <button type="button" class="ai-engine-card${s.aiProvider === 'openai-compatible' ? ' on' : ''}" data-act="set-choice" data-v="openai-compatible">
+                <span class="ai-eng-art" aria-hidden="true">${AI_ENGINE_SPIRITS.custom}</span>
+                <span class="ai-eng-name">${L('自定义 API', 'Custom API')}</span>
+                <span class="ai-eng-sub">${L('自带 Key', 'BYO Key')}</span>
+              </button>
+            </div>
+            <div class="set-grok-quota-box${s.aiProvider !== 'openai-compatible' && s.aiProvider !== 'xguru-pro' ? '' : ' hidden'}" data-grok-quota-box="1">
+              ${renderGrokQuotaBoxInner(m, ui)}
+            </div>
+            <div class="set-api-box${s.aiProvider === 'openai-compatible' ? '' : ' hidden'}" data-api-box="1">
+              <input type="text" class="set-inp" data-set-str="aiBaseUrl" value="${esc(s.aiBaseUrl || '')}" placeholder="Base URL (https://api.deepseek.com/v1)">
+              <input type="text" class="set-inp" data-set-str="aiModel" value="${esc(s.aiModel || '')}" placeholder="${L('模型名（如 deepseek-chat）', 'Model (e.g. gpt-4o-mini)')}">
+              <input type="password" class="set-inp" data-set-aikey="1" value="${esc((ui && ui.aiKeyMasked) || '')}" placeholder="${L('API Key（仅存本机）', 'API Key (stored locally)')}">
+            </div>
+            <div class="set-pro-ai-note${s.proActive ? ' is-active' : ' is-upsell'}${s.aiProvider === 'xguru-pro' ? '' : ' hidden'}" data-pro-ai-box="1">
+              <span class="set-pro-ai-mascot" aria-hidden="true">${PRO_MASCOT_SVG}</span>
+              ${s.proActive
+                ? `<div class="set-pro-ai-copy"><b>${L('XGuru Pro 已启用', 'XGuru Pro active')}</b><span>${L('每日 100 次官方稳定出稿', '100 hosted drafts/day')}</span></div>
+                   <span class="set-pro-ai-ok">${L('已开通', 'Active')}</span>`
+                : `<div class="set-pro-ai-copy"><b>${L('需开通会员才能使用', 'Pro membership required')}</b><span>${L('每日 100 次官方稳定出稿', '100 hosted drafts/day')}</span></div>
+                   <button type="button" class="set-pro-ai-cta" data-act="pro-panel">${L('立即开通', 'Get Pro')}</button>`}
+            </div>
           </div>
         </div>
       </div>
-      <div class="set-cards">
-        <button type="button" class="diag-card${exportDone ? ' done' : ''}" data-act="export-log">
-          <span class="diag-ic" aria-hidden="true">${ICONS.log}</span>
-          <span class="diag-txt">
-            <b>${L('导出日志', 'Export log')}</b>
-            <span>${exportDone ? esc(ui.exportNote) : L('仅含状态，不含隐私', 'No private data')}</span>
-          </span>
-          <span class="diag-go">${exportDone ? L('已导出 ✓', 'Exported ✓') : L('导出 JSON', 'Export JSON')}</span>
-        </button>
-        <a class="rate-card" href="${esc(reviewUrl())}" target="_blank" rel="noopener">
-          <span class="rate-stars" aria-hidden="true">★★★★★</span>
-          <span class="rate-txt">
-            <b>${L('给个五星好评', 'Leave a review')}</b>
-            <span>${L('支持作者持续更新', 'Support future updates')}</span>
-          </span>
-          <span class="rate-go">${L('去评价 →', 'Review →')}</span>
-        </a>
-      </div>
-      <div class="btns">
-        <button type="button" data-act="clear" class="danger">${L('清空数据', 'Clear data')}</button>
-        <span class="btns-right">
-          <button type="button" data-act="settings-back">${L('取消', 'Cancel')}</button>
-          <button type="button" data-act="save-settings" class="primary">${L('保存', 'Save')}</button>
-        </span>
-      </div>
+    </div>`;
+  }
+
+  function renderSettingsFoot() {
+    return `<div class="btns set-foot">
+      <button type="button" data-act="clear" class="danger">${L('清空数据', 'Clear data')}</button>
+      <span class="btns-right">
+        <button type="button" data-act="settings-back">${L('取消', 'Cancel')}</button>
+        <button type="button" data-act="save-settings" class="primary">${L('保存', 'Save')}</button>
+      </span>
     </div>`;
   }
 
@@ -1177,6 +2162,15 @@
         const on = draftStr.includes(c.val);
         return `<button type="button" class="cp-tpl celeb-spirit-card${on ? ' on' : ''}" data-act="celebrate-persona-chip" data-v="${esc(c.val)}" aria-pressed="${on ? 'true' : 'false'}" title="${esc(c.val)}">${ic ? `<img class="cp-tpl-ic" src="${esc(ic)}" alt="" aria-hidden="true">` : ''}<span class="cp-tpl-lb">${esc(c.label)}</span></button>`;
       }).join('');
+      const isPro = !!(m.settings && m.settings.proActive);
+      const proNudgeHtml = isPro ? '' : `<button type="button" class="celeb-pro-card" data-act="celebrate-open-pro">
+        <span class="celeb-pro-ic" aria-hidden="true">${PRO_MASCOT_MINI_SVG}</span>
+        <span class="celeb-pro-txt">
+          <b>${L('需要更高额度与跨设备同步？', 'Want higher quota & cloud sync?')}</b>
+          <span>${L('开通 Pro 享每日 100 次云端出稿、云备份与精选分身包', 'Pro adds 100 daily AI drafts, cloud backup & curated packs')}</span>
+        </span>
+        <span class="celeb-pro-cta">${L('了解 Pro →', 'See Pro →')}</span>
+      </button>`;
       return `<div class="ob-backdrop" data-act="dismiss-celebrate">
         <div class="ob-modal celeb-modal celeb-spirit" role="dialog" aria-modal="true" aria-label="${L('定制你的蓝V小精灵', 'Meet your AI Spirit')}" data-stop="1">
           <div class="ob-mhead celeb-mhead has-back">
@@ -1205,6 +2199,9 @@
                 <span>${L('数据仅存本地，100% 归你所有', 'Local-only storage · 100% your data')}</span>
               </div>
             </div>
+            ${proNudgeHtml}
+          </div>
+          <div class="celeb-mfoot">
             <div class="celeb-actions split">
               <button type="button" class="celeb-btn ghost" data-act="celebrate-home">${L('稍后再设', 'Later')}</button>
               <button type="button" class="celeb-btn primary" data-act="celebrate-save-spirit">${L('保存并回主页', 'Save & start')}</button>
@@ -1253,6 +2250,8 @@
               </div>
             </div>
           </div>
+        </div>
+        <div class="celeb-mfoot">
           <div class="celeb-actions celeb-actions-stack">
             <button type="button" class="celeb-btn primary" data-act="celebrate-next-spirit">${L('下一步：配置小精灵设定 →', 'Next: Set up AI Spirit →')}</button>
             <button type="button" class="celeb-skip-link" data-act="celebrate-home">${L('先跳过，回到主页', 'Skip to Home')}</button>
@@ -1272,12 +2271,13 @@
   function renderVelocityBadge(v) {
     const num = Number.isFinite(v) && v > 0 ? v : 0;
     const tier = num >= 10000 ? 'hot' : (num >= 1000 ? 'rising' : 'calm');
-    const icon = tier === 'hot' ? '🔥' : (tier === 'rising' ? '🚀' : '🌱');
+    const svgKey = tier === 'hot' ? 'viral' : (tier === 'rising' ? 'surging' : 'sprout');
+    const svg = VELOCITY_MASCOT_SVGS[svgKey] || '';
     const tip = L(
       `曝光流速：约 ${Math.round(num).toLocaleString('en-US')}/小时`,
       `Velocity: ~${Math.round(num).toLocaleString('en-US')} views/hour`,
     );
-    return `<span class="vel-pill vel-${tier}" title="${esc(tip)}">${icon} ${esc(fmtVelocity(num))}</span>`;
+    return `<span class="vel-pill vel-${tier}" title="${esc(tip)}">${svg}<span class="xguru-vel-num">${esc(fmtVelocity(num))}</span></span>`;
   }
 
   function pickTweetText(t) {
@@ -1388,11 +2388,45 @@
     return `${toolbar}<div class="cp-list">${rows}</div>`;
   }
 
+  function renderPackImportPreview(bms, ui) {
+    const packInput = String((ui && ui.bmPackInput) || '');
+    const parsed = packInput.trim() && B && typeof B.parseBenchmarkPack === 'function'
+      ? B.parseBenchmarkPack(packInput)
+      : null;
+    const bmSet = new Set((Array.isArray(bms) ? bms : []).map((b) => String(b.handle || '').toLowerCase()));
+    if (parsed && parsed.ok) {
+      const newCnt = parsed.creators.filter((c) => !bmSet.has(c.handle.toLowerCase())).length;
+      const existCnt = parsed.creators.length - newCnt;
+      const hasUpdateCards = parsed.creators.some((c) => bmSet.has(c.handle.toLowerCase()) && c.styleCard);
+      const previewChips = parsed.creators.slice(0, 12).map((c) => {
+        const exists = bmSet.has(c.handle.toLowerCase());
+        return `<span class="bm-pack-prev-chip${exists ? ' exist' : ''}">${esc(c.name || c.handle)} <i>@${esc(c.handle)}</i>${c.styleCard ? ' ✦' : ''}</span>`;
+      }).join('');
+      return `<div class="bm-pack-prev">
+        <div class="bm-pack-prev-st">${esc(L(
+          `识别到 ${parsed.creators.length} 位分身（新增 ${newCnt} 位${existCnt ? `，已关注 ${existCnt} 位` : ''}）`,
+          `Found ${parsed.creators.length} creator${parsed.creators.length > 1 ? 's' : ''} (${newCnt} new${existCnt ? `, ${existCnt} already watched` : ''})`
+        ))}</div>
+        <div class="bm-pack-chips">${previewChips}</div>
+        ${hasUpdateCards ? `<label class="bm-pack-opt"><input type="checkbox" data-act="bm-pack-toggle-update-cards"${ui.bmPackUpdateCards ? ' checked' : ''}><span>${L('用分享包里的风格卡覆盖已有分身', 'Update style cards for existing creators')}</span></label>` : ''}
+        <div class="bm-pack-foot">
+          <span></span>
+          <button type="button" class="mini-act solid" data-act="bm-pack-confirm-import">${L('确认导入并拉取', 'Import & Fetch')}</button>
+        </div>
+      </div>`;
+    }
+    if (packInput.trim()) {
+      return `<div class="bm-err">${L('未识别到有效的分身分享码（需包含 XGURU-PACK:v1:... 或 JSON）', 'Invalid share pack (expects XGURU-PACK:v1:... or JSON)')}</div>`;
+    }
+    return '';
+  }
+
   function renderBenchmarksTab(m, ui) {
     const s = m.settings || {};
     const bms = (m.benchmarks && Array.isArray(m.benchmarks.list)) ? m.benchmarks.list : [];
     const cands = (m.benchmarks && Array.isArray(m.benchmarks.candidates)) ? m.benchmarks.candidates : [];
     const limited = m.rateLimitUntil && m.rateLimitUntil > m.now;
+    const voicePerf = m.voicePerf || {};
 
     if (ui.bmDetailHandle) {
       const target = bms.find((b) => String(b.handle || '').toLowerCase() === String(ui.bmDetailHandle).toLowerCase());
@@ -1403,22 +2437,82 @@
       const sortBy = s.bmSort === 'velocity' ? 'velocity' : 'views';
       const detail = B ? B.getBenchmarkTopPosts(target, { rangeDays, sortBy, now: m.now, limit: 8, lang: LANG }) : { top: [], summary: '' };
       const fetching = ui.bmFetchingHandle && ui.bmFetchingHandle.toLowerCase() === target.handle.toLowerCase();
+      const postCnt = Array.isArray(target.posts) ? target.posts.length : 0;
+      const perf = voicePerf[String(target.handle || '').toLowerCase()] || null;
+      const isStyleBusy = Boolean(ui.bmStyleBusyHandle && ui.bmStyleBusyHandle.toLowerCase() === target.handle.toLowerCase());
+      const isStyleEditing = Boolean(ui.bmStyleEditing);
+      const styleCard = target.styleCard && String(target.styleCard.text || '').trim() ? target.styleCard : null;
 
       const header = `<div class="bm-dhead">
         <button type="button" class="back-btn" data-act="bm-back">${ICONS.back}<span>${L('对标近期爆款', 'Creator top posts')}</span></button>
         <div class="bm-dtools">
           <button type="button" class="icon-btn${fetching ? ' spinning' : ''}" data-act="bm-refresh-one" data-v="${esc(target.handle)}" title="${L('刷新该账号', 'Refresh creator')}"${fetching || limited ? ' disabled' : ''}>${ICONS.sync}</button>
           <button type="button" class="icon-btn" data-act="bm-remove" data-v="${esc(target.handle)}" title="${L('移出对标', 'Remove')}">${ICONS.trash}</button>
+          <button type="button" class="mini-act solid bm-write-hero" data-act="bm-write-as" data-v="${esc(target.handle)}">${ICONS.sparkle}<span>${L('用 TA 风格写', 'Write as')}</span></button>
         </div>
       </div>
-      <div class="bm-profile">
-        ${target.avatar ? `<img class="bm-ava" src="${esc(target.avatar)}" alt="">` : `<span class="bm-ava fb">${esc(target.handle.slice(0, 1).toUpperCase())}</span>`}
-        <div class="bm-pinfo">
-          <b>${esc(target.name || target.handle)}</b>
-          <span>@${esc(target.handle)} · ${target.updatedAt ? L(`更新于 ${fmtAgo(target.updatedAt, m.now)}`, `Updated ${fmtAgo(target.updatedAt, m.now)}`) : L('正在拉取…', 'Fetching…')}</span>
+      <div class="bm-profile-wrap">
+        <div class="bm-profile">
+          ${target.avatar ? `<img class="bm-ava" src="${esc(target.avatar)}" alt="">` : `<span class="bm-ava fb">${esc(target.handle.slice(0, 1).toUpperCase())}</span>`}
+          <div class="bm-pinfo">
+            <b>${esc(target.name || target.handle)}</b>
+            <span>@${esc(target.handle)} · ${L(`近30天已存 ${postCnt} 条`, `${postCnt} archived`)} · ${target.updatedAt ? L(`${fmtAgo(target.updatedAt, m.now)}更新`, `Updated ${fmtAgo(target.updatedAt, m.now)}`) : L('正在拉取…', 'Fetching…')}</span>
+          </div>
         </div>
-      </div>
-      <div class="tophead small">
+        ${perf && perf.count > 0 ? `<div class="bm-perf-strip">${esc(L(
+          `用 TA 风格发过 ${perf.count} 篇${perf.avgImpressions > 0 ? ` · 平均曝光 ${fmtCount(perf.avgImpressions)}` : ''}${perf.liftPct != null ? `（${perf.liftPct >= 0 ? '高于' : '低于'}均值 ${perf.liftPct >= 0 ? '+' : ''}${perf.liftPct}%）` : ''}`,
+          `Drafted ${perf.count} post${perf.count > 1 ? 's' : ''} in voice${perf.avgImpressions > 0 ? ` · avg ${fmtCount(perf.avgImpressions)} views` : ''}${perf.liftPct != null ? ` (${perf.liftPct >= 0 ? '+' : ''}${perf.liftPct}% vs avg)` : ''}`
+        ))}</div>` : ''}
+      </div>`;
+
+      const maxScLen = B && B.MAX_STYLE_CARD_LEN ? B.MAX_STYLE_CARD_LEN : 800;
+      let styleCardHtml = '';
+      if (isStyleEditing) {
+        const draftVal = ui.bmStyleDraft != null ? String(ui.bmStyleDraft) : (styleCard ? styleCard.text : '');
+        styleCardHtml = `<div class="bm-style-card editing">
+          <div class="bm-sc-head">
+            <span class="bm-sc-title">${ICONS.sparkle}<span>${L('编辑风格卡', 'Edit Style Card')}</span></span>
+            <span class="bm-sc-cnt">${draftVal.length}/${maxScLen}</span>
+          </div>
+          <textarea class="bm-style-inp" rows="4" maxlength="${maxScLen}" placeholder="${L('写下你希望复刻的开场方式、段落节奏、语气习惯…', 'Describe opening hook, pacing, and tone rules…')}">${esc(draftVal)}</textarea>
+          <div class="bm-sc-foot">
+            <span>${styleCard ? `<button type="button" class="cp-mute" data-act="bm-style-clear" data-v="${esc(target.handle)}">${L('清空', 'Clear')}</button>` : ''}</span>
+            <span class="bm-sc-btns">
+              <button type="button" class="chip-xs" data-act="bm-style-cancel">${L('取消', 'Cancel')}</button>
+              <button type="button" class="chip-xs pri" data-act="bm-style-save" data-v="${esc(target.handle)}">${L('保存', 'Save')}</button>
+            </span>
+          </div>
+        </div>`;
+      } else if (styleCard) {
+        const scLines = String(styleCard.text || '').split('\n').map((l) => l.trim()).filter(Boolean).map((line) => {
+          const mColon = line.match(/^([^：:]{1,12}[：:])\s*(.+)$/);
+          if (mColon) return `<div class="bm-sc-line"><b>${esc(mColon[1])}</b><span>${esc(mColon[2])}</span></div>`;
+          return `<div class="bm-sc-line"><span>${esc(line)}</span></div>`;
+        }).join('');
+        styleCardHtml = `<div class="bm-style-card">
+          <div class="bm-sc-head">
+            <span class="bm-sc-title">${ICONS.sparkle}<span>${L('TA 的风格卡', 'Style Card')}</span><span class="bm-sc-badge">${L('已生效', 'Active')}</span></span>
+            <span class="bm-sc-acts">
+              <button type="button" class="link-btn" data-act="bm-style-extract" data-v="${esc(target.handle)}"${isStyleBusy ? ' disabled' : ''}>${isStyleBusy ? L('提炼中…', 'Distilling…') : L('重新提炼', 'Redistill')}</button>
+              <span class="bm-sc-dot" aria-hidden="true">·</span>
+              <button type="button" class="link-btn" data-act="bm-style-edit" data-v="${esc(target.handle)}">${L('编辑', 'Edit')}</button>
+            </span>
+          </div>
+          <div class="bm-sc-body">${scLines}</div>
+          <div class="bm-sc-note">${L('写稿时与近期推文共同生效，支持手动微调', 'Applied alongside recent posts when drafting — editable anytime')}</div>
+          ${ui.bmStyleError ? `<div class="bm-err">${esc(ui.bmStyleError)}</div>` : ''}
+        </div>`;
+      } else {
+        styleCardHtml = `<div class="bm-style-card empty">
+          <div class="bm-sc-empty-row">
+            <span class="bm-sc-empty-txt">${L('提炼 3 条风格特征，与近期推文一起稳定复刻 TA 的写法', 'Distill 3 repeatable style traits to pair with recent posts')}</span>
+            <button type="button" class="chip-xs pri" data-act="bm-style-extract" data-v="${esc(target.handle)}"${isStyleBusy ? ' disabled' : ''}>${ICONS.sparkle}<span>${isStyleBusy ? L('提炼中…', 'Distilling…') : L('提炼风格卡', 'Distill Card')}</span></button>
+          </div>
+          ${ui.bmStyleError ? `<div class="bm-err">${esc(ui.bmStyleError)}</div>` : ''}
+        </div>`;
+      }
+
+      const controls = `<div class="tophead small">
         <span class="segs">
           <button type="button" class="seg${rangeDays === 7 ? ' on' : ''}" data-act="bm-range" data-v="7">${L('近 7 天', '7 days')}</button>
           <button type="button" class="seg${rangeDays === 30 ? ' on' : ''}" data-act="bm-range" data-v="30">${L('近 30 天', '30 days')}</button>
@@ -1430,10 +2524,10 @@
       </div>`;
 
       if (target.lastError && !detail.top.length) {
-        return `${header}<div class="empty-card warn">${esc(target.lastError)}</div>`;
+        return `${header}${styleCardHtml}${controls}<div class="empty-card warn">${esc(target.lastError)}</div>`;
       }
       if (!detail.top.length) {
-        return `${header}<div class="empty-card">${fetching ? L('正在从 X 网页拉取该账号近期推文…', 'Loading creator posts from X…') : L(`近 ${rangeDays} 天暂无归档推文，可点右上角刷新按钮同步。`, `No posts archived in last ${rangeDays} days. Click refresh above.`)}</div>`;
+        return `${header}${styleCardHtml}${controls}<div class="empty-card">${fetching ? L('正在从 X 网页拉取该账号近期推文…', 'Loading creator posts from X…') : L(`近 ${rangeDays} 天暂无归档推文，可点右上角刷新按钮同步。`, `No posts archived in last ${rangeDays} days. Click refresh above.`)}</div>`;
       }
 
       const maxMetric = Math.max(1, ...detail.top.map((p) => sortBy === 'velocity' ? (p.velocity || 0) : (p.views || 0)));
@@ -1462,7 +2556,7 @@
           </div>
         </div>`;
       }).join('');
-      return `${header}${ins}<div class="cp-list">${postsHtml}</div>`;
+      return `${header}${styleCardHtml}${controls}${ins}<div class="cp-list">${postsHtml}</div>`;
     }
 
     const activeTrack = s.bmTrack || 'all';
@@ -1590,36 +2684,174 @@
     }
 
     const filteredBms = bms.filter((b) => activeTrack === 'all' || b.track === activeTrack);
+    const utilBar = `<div class="bm-util-bar">
+      <span class="bm-util-st">${bms.length ? L(`已关注 ${bms.length} 位分身 · 自动保鲜`, `${bms.length} persona${bms.length === 1 ? '' : 's'} · auto-fresh`) : L('添加或导入分身包即可使用', 'Add or import a persona pack')}</span>
+      <span class="bm-util-acts">
+        <button type="button" class="chip-xs bm-official-btn${ui.bmPackMode === 'official' ? ' pri' : ''}" data-act="bm-pack-official-open">✦ ${L('官方精选包', 'Official Packs')}</button>
+        <button type="button" class="chip-xs${ui.bmPackMode === 'import' ? ' pri' : ''}" data-act="bm-pack-import-open">${L('导入', 'Import')}</button>
+        ${bms.length ? `<button type="button" class="chip-xs${ui.bmPackMode === 'export' ? ' pri' : ''}" data-act="bm-pack-export-open">${L('分享分身包', 'Share Pack')}</button>` : ''}
+      </span>
+    </div>`;
+
+    let packBox = '';
+    if (ui.bmPackMode === 'export' && bms.length) {
+      const selSet = Array.isArray(ui.bmPackSelected)
+        ? new Set(ui.bmPackSelected.map((x) => String(x || '').toLowerCase()))
+        : new Set(bms.map((b) => String(b.handle || '').toLowerCase()));
+      const incCards = ui.bmPackIncludeCards !== false;
+      const chipsHtml = bms.map((b) => {
+        const on = selSet.has(String(b.handle || '').toLowerCase());
+        return `<button type="button" class="bm-pack-chip${on ? ' on' : ''}" data-act="bm-pack-toggle-item" data-v="${esc(b.handle)}" aria-pressed="${on ? 'true' : 'false'}">${on ? '✓ ' : ''}${esc(b.name || b.handle)}</button>`;
+      }).join('');
+      packBox = `<div class="bm-pack-box">
+        <div class="bm-pack-head">
+          <b>${L('分享写作分身包', 'Share Persona Pack')}</b>
+          <button type="button" class="bm-pack-x" data-act="bm-pack-close" aria-label="${L('关闭', 'Close')}">✕</button>
+        </div>
+        <div class="bm-pack-chips">${chipsHtml}</div>
+        <label class="bm-pack-opt">
+          <input type="checkbox" data-act="bm-pack-toggle-cards"${incCards ? ' checked' : ''}>
+          <span>${L('附带已提炼的风格卡（不含个人数据）', 'Include style cards (zero private data)')}</span>
+        </label>
+        <div class="bm-pack-foot">
+          <span class="bm-pack-cnt">${L(`已选 ${selSet.size} 位`, `${selSet.size} selected`)}</span>
+          <button type="button" class="mini-act solid" data-act="bm-pack-copy"${selSet.size === 0 ? ' disabled' : ''}>${L('复制分享包', 'Copy Share Pack')}</button>
+        </div>
+        ${ui.bmPackNotice ? `<div class="bm-pack-note">${esc(ui.bmPackNotice)}</div>` : ''}
+      </div>`;
+    } else if (ui.bmPackMode === 'import') {
+      const packInput = String(ui.bmPackInput || '');
+      const previewHtml = renderPackImportPreview(bms, ui);
+      packBox = `<div class="bm-pack-box">
+        <div class="bm-pack-head">
+          <b>${L('导入分身分享包', 'Import Persona Pack')}</b>
+          <button type="button" class="bm-pack-x" data-act="bm-pack-close" aria-label="${L('关闭', 'Close')}">✕</button>
+        </div>
+        <textarea class="bm-pack-inp" rows="3" placeholder="${L('粘贴整段群分享消息或 XGURU-PACK:v1:... 分享码', 'Paste shared message or XGURU-PACK:v1:... code')}">${esc(packInput)}</textarea>
+        <div class="bm-pack-prev-wrap">${previewHtml}</div>
+        ${ui.bmPackNotice ? `<div class="bm-pack-note">${esc(ui.bmPackNotice)}</div>` : ''}
+      </div>`;
+    } else if (ui.bmPackMode === 'official') {
+      const packs = Array.isArray(ui.officialPacks) ? ui.officialPacks : [];
+      const acctLike = { benchmarks: m.benchmarks };
+      let bodyHtml = '';
+      if (ui.officialPacksLoading) {
+        bodyHtml = `<div class="bm-opack-empty">${L('正在拉取官方精选分身包…', 'Loading curated persona packs…')}</div>`;
+      } else if (ui.officialPacksError) {
+        bodyHtml = `<div class="bm-opack-empty err">
+          <span>${esc(ui.officialPacksError)}</span>
+          <button type="button" class="chip-xs" data-act="bm-pack-official-refresh">${L('重试', 'Retry')}</button>
+        </div>`;
+      } else if (!packs.length) {
+        bodyHtml = `<div class="bm-opack-empty">
+          <span>${L('暂无可用官方分身包，点刷新重新获取', 'No curated packs loaded yet')}</span>
+          <button type="button" class="chip-xs" data-act="bm-pack-official-refresh">${L('刷新', 'Refresh')}</button>
+        </div>`;
+      } else {
+        bodyHtml = `<div class="bm-opack-list">${packs.map((pack) => {
+          const title = LANG === 'en' ? (pack.titleEn || pack.titleZh || pack.id) : (pack.titleZh || pack.titleEn || pack.id);
+          const desc = LANG === 'en' ? (pack.descEn || pack.descZh || '') : (pack.descZh || pack.descEn || '');
+          const trackTxt = B ? B.trackLabel(pack.track, LANG) : String(pack.track || '');
+          const items = Array.isArray(pack.creators) && pack.creators.length
+            ? pack.creators
+            : (Array.isArray(pack.creatorPreviews) ? pack.creatorPreviews : []);
+          const cnt = Number(pack.creatorCount) || items.length;
+          const canInstall = Boolean(s.proActive && Array.isArray(pack.creators) && pack.creators.length);
+          const state = B && typeof B.computeOfficialPackInstallState === 'function'
+            ? B.computeOfficialPackInstallState(acctLike, pack)
+            : { allInstalled: false };
+          const avasHtml = items.slice(0, 4).map((c) => {
+            const safeAv = c && /^https?:\/\//i.test(String(c.avatar || '')) ? esc(c.avatar) : '';
+            const fb = esc((String((c && (c.name || c.handle)) || '?').trim()[0] || '?').toUpperCase());
+            return safeAv
+              ? `<img class="bm-opack-ava" src="${safeAv}" alt="" loading="lazy" referrerpolicy="no-referrer">`
+              : `<span class="bm-opack-ava fb">${fb}</span>`;
+          }).join('');
+          const namesSummary = items.slice(0, 3).map((c) => c.name || `@${c.handle}`).join(LANG === 'en' ? ', ' : '、')
+            + (items.length > 3 ? (LANG === 'en' ? ` +${items.length - 3}` : ` 等${items.length}位`) : '');
+          const actionHtml = canInstall
+            ? (state.allInstalled
+              ? `<span class="bm-opack-done">✓ ${L('已安装', 'Installed')}</span>
+                 <button type="button" class="chip-xs" data-act="bm-pack-official-install" data-v="${esc(pack.id)}" title="${L('同步官方最新风格卡', 'Refresh official style cards')}">${L('更新风格卡', 'Update Cards')}</button>`
+              : `<button type="button" class="mini-act solid" data-act="bm-pack-official-install" data-v="${esc(pack.id)}">${L('一键导入', 'Install')}</button>`)
+            : `<button type="button" class="mini-act bm-opack-lock" data-act="pro-panel">👑 ${L('Pro 解锁', 'Unlock Pro')}</button>`;
+          return `<div class="bm-opack-card" data-opack-id="${esc(pack.id)}">
+            <div class="bm-opack-top">
+              <div class="bm-opack-title"><b>${esc(title)}</b>${trackTxt ? `<span class="bm-tchip">${esc(trackTxt)}</span>` : ''}</div>
+              <span class="bm-opack-meta">${esc(L(`${cnt} 位 · 含风格卡`, `${cnt} creators · style cards`))}</span>
+            </div>
+            ${desc ? `<div class="bm-opack-desc">${esc(desc)}</div>` : ''}
+            <div class="bm-opack-foot">
+              <div class="bm-opack-creators">
+                <span class="bm-opack-avas">${avasHtml}</span>
+                <span class="bm-opack-names">${esc(namesSummary)}</span>
+              </div>
+              <div class="bm-opack-acts">${actionHtml}</div>
+            </div>
+          </div>`;
+        }).join('')}</div>`;
+      }
+      packBox = `<div class="bm-pack-box is-official" data-official-packs-box="1">
+        <div class="bm-pack-head">
+          <div class="bm-pack-head-l">
+            <b>✦ ${L('官方精选博主分身包', 'Official Curated Packs')}</b>
+            ${ui.officialPacksVersion ? `<span class="bm-pack-ver">v${esc(ui.officialPacksVersion)}</span>` : ''}
+          </div>
+          <div class="bm-pack-head-r">
+            <button type="button" class="chip-xs" data-act="bm-pack-official-refresh"${ui.officialPacksLoading ? ' disabled' : ''}>${L('刷新', 'Refresh')}</button>
+            <button type="button" class="bm-pack-x" data-act="bm-pack-close" aria-label="${L('关闭', 'Close')}">✕</button>
+          </div>
+        </div>
+        ${bodyHtml}
+        ${ui.bmPackNotice ? `<div class="bm-pack-note">${esc(ui.bmPackNotice)}</div>` : ''}
+      </div>`;
+    }
+
     let listHtml = '';
     if (!filteredBms.length) {
       listHtml = `<div class="empty-card">${bms.length ? L('当前分组下暂无对标账号，点上方预设或手动添加即可。', 'No creators in this track yet.') : L('从上方一键导入预设赛道，或输入任意 @handle 开始追踪对标近期爆款。', 'Pick starter creators above or add any @handle to track their recent hits.')}</div>`;
     } else {
       listHtml = `<div class="bm-list">${filteredBms.map((b) => {
-        const sub = b.maxViews7d > 0
-          ? L(`近7天最高 <b>${fmtCount(b.maxViews7d)}</b>`, `7d peak <b>${fmtCount(b.maxViews7d)}</b>`)
-          : (b.updatedAt ? L('近7天暂无记录', 'No 7d posts') : L('点击拉取近期爆款', 'Click to load'));
+        const perf = voicePerf[String(b.handle || '').toLowerCase()] || null;
+        const subMetric = b.maxViews7d > 0
+          ? L(`7天峰值 ${fmtCount(b.maxViews7d)}`, `7d peak ${fmtCount(b.maxViews7d)}`)
+          : (b.updatedAt ? L('近7天暂无记录', 'No 7d posts') : L('待拉取', 'Tap to load'));
         const tLbl = B ? B.trackLabel(b.track, LANG) : '';
+        const postCnt = Array.isArray(b.posts) ? b.posts.length : 0;
+        const badgeHtml = perf && perf.count > 0
+          ? `<span class="bm-perf-pill">${esc(perf.avgImpressions > 0
+            ? L(`分身 ${perf.count}篇 · 均曝 ${fmtCount(perf.avgImpressions)}`, `${perf.count} posts · ${fmtCount(perf.avgImpressions)}`)
+            : L(`分身 ${perf.count}篇`, `${perf.count} in voice`))}</span>`
+          : (b.styleCard && b.styleCard.text
+            ? `<span class="bm-tag-pill">${L('风格卡已生成', 'Style card')}</span>`
+            : (postCnt > 0 ? `<span class="bm-tag-pill">${L(`已存 ${postCnt} 条`, `${postCnt} posts`)}</span>` : ''));
         return `<div class="bm-row" role="button" tabindex="0" data-act="bm-open" data-v="${esc(b.handle)}">
           ${b.avatar ? `<img class="bm-ava" src="${esc(b.avatar)}" alt="">` : `<span class="bm-ava fb">${esc(b.handle.slice(0, 1).toUpperCase())}</span>`}
           <div class="bm-rmain">
             <div class="bm-rname"><b>${esc(b.name || b.handle)}</b>${tLbl ? `<span class="bm-tchip">${esc(tLbl)}</span>` : ''}</div>
-            <div class="bm-rhandle">@${esc(b.handle)}</div>
+            <div class="bm-rhandle">@${esc(b.handle)} · ${esc(subMetric)}</div>
           </div>
-          <div class="bm-rmetric">${sub}</div>
-          <span class="bm-go" aria-hidden="true">›</span>
+          <div class="bm-rside">
+            ${badgeHtml}
+            <button type="button" class="chip-xs pri bm-write-btn" data-act="bm-write-as" data-v="${esc(b.handle)}" title="${esc(L(`用 ${b.name || b.handle} 的风格写一条`, `Draft in ${b.name || b.handle}'s voice`))}">${ICONS.sparkle}<span>${L('写', 'Draft')}</span></button>
+          </div>
         </div>`;
       }).join('')}</div>`;
     }
 
-    const coolMin = limited ? Math.max(1, Math.ceil((m.rateLimitUntil - m.now) / 60000)) : 0;
-    const footBar = bms.length
-      ? `<div class="bm-foot">
-          <span class="bm-sync-st">${limited ? L(`限流冷却中（约 ${coolMin}m）`, `Rate limit (${coolMin}m)`) : (ui.bmSyncing ? esc(ui.bmSyncProgress || L('正在轮流更新…', 'Refreshing…')) : (m.benchmarks && m.benchmarks.updatedAt ? L(`${fmtAgo(m.benchmarks.updatedAt, m.now)}同步 · 自动轮转`, `Synced ${fmtAgo(m.benchmarks.updatedAt, m.now)} · Auto`) : L('自动轮转更新', 'Auto round-robin')))}</span>
-          <button type="button" class="mini-act" data-act="bm-sync-all"${ui.bmSyncing || limited ? ' disabled' : ''}>${ui.bmSyncing ? L('同步中', 'Syncing') : L('全部刷新', 'Refresh all')}</button>
-        </div>`
-      : '';
+    return `${topTools}${addBar}${addDrawer}${utilBar}${packBox}${listHtml}`;
+  }
 
-    return `${topTools}${addBar}${addDrawer}${listHtml}${footBar}`;
+  function renderBenchmarksFoot(m, ui) {
+    if (ui && ui.bmDetailHandle) return '';
+    const bms = (m.benchmarks && Array.isArray(m.benchmarks.list)) ? m.benchmarks.list : [];
+    if (!bms.length) return '';
+    const limited = m.rateLimitUntil && m.rateLimitUntil > m.now;
+    const coolMin = limited ? Math.max(1, Math.ceil((m.rateLimitUntil - m.now) / 60000)) : 0;
+    return `<div class="bm-foot bm-foot-pinned">
+      <span class="bm-sync-st">${limited ? L(`限流冷却中（约 ${coolMin}m）`, `Rate limit (${coolMin}m)`) : (ui.bmSyncing ? esc(ui.bmSyncProgress || L('正在轮流更新…', 'Refreshing…')) : (m.benchmarks && m.benchmarks.updatedAt ? L(`${fmtAgo(m.benchmarks.updatedAt, m.now)}同步 · 自动轮转`, `Synced ${fmtAgo(m.benchmarks.updatedAt, m.now)} · Auto`) : L('自动轮转更新', 'Auto round-robin')))}</span>
+      <button type="button" class="mini-act" data-act="bm-sync-all"${ui.bmSyncing || limited ? ' disabled' : ''}>${ui.bmSyncing ? L('同步中', 'Syncing') : L('全部刷新', 'Refresh all')}</button>
+    </div>`;
   }
 
   function copilotTplIconUrl(t) {
@@ -1633,15 +2865,239 @@
     return '';
   }
 
+  function renderVoicePicker(m, opts) {
+    const o = opts || {};
+    const scope = String(o.scope || 'copilot');
+    const acts = Object.assign({
+      select: 'copilot-voice',
+      quickToggle: 'copilot-quick-voice-toggle',
+      quickSubmit: 'copilot-quick-voice-submit',
+      quickAuthor: 'copilot-quick-voice-author',
+      refresh: 'copilot-voice-refresh',
+      styleCard: 'copilot-style-card-open',
+      goBm: 'copilot-go-bm',
+    }, o.actions || {});
+    const bms = (m && m.benchmarks && Array.isArray(m.benchmarks.list)) ? m.benchmarks.list : [];
+    const sortedBms = B && typeof B.sortBenchmarksForVoice === 'function' ? B.sortBenchmarksForVoice(bms) : bms;
+    const rawVoiceHandle = String(o.selectedHandle || '').replace(/^@+/, '').trim();
+    const activeVoiceBm = o.activeVoiceBm !== undefined
+      ? o.activeVoiceBm
+      : (rawVoiceHandle ? bms.find((b) => b && String(b.handle || '').toLowerCase() === rawVoiceHandle.toLowerCase()) || null : null);
+    const activeVoiceHandle = activeVoiceBm ? String(activeVoiceBm.handle || '') : '';
+    const activeVoiceName = activeVoiceBm ? (activeVoiceBm.name || activeVoiceBm.handle) : '';
+    const cachedVoiceSet = o.cachedVoiceSet instanceof Set ? o.cachedVoiceSet : new Set();
+
+    const selfCached = cachedVoiceSet.has('');
+    const selfAvaHtml = m && m.avatar
+      ? `<img class="cp-v-ava" src="${esc(m.avatar)}" alt="">`
+      : `<span class="cp-v-ava fb">${esc(String((m && m.handle) || 'M').slice(0, 1).toUpperCase())}</span>`;
+    const selfChip = `<button type="button" class="cp-v-chip${!activeVoiceHandle ? ' on' : ''}" data-act="${esc(acts.select)}" data-v="" aria-pressed="${!activeVoiceHandle ? 'true' : 'false'}">
+      <span class="cp-v-avawrap">${selfAvaHtml}${selfCached ? '<i class="cp-v-dot" aria-hidden="true"></i>' : ''}</span>
+      <span class="cp-v-name">${L('我的风格', 'My Voice')}</span>
+    </button>`;
+    const bmChips = sortedBms.slice(0, 12).map((b) => {
+      const on = activeVoiceHandle.toLowerCase() === String(b.handle || '').toLowerCase();
+      const hasCached = cachedVoiceSet.has(String(b.handle || '').toLowerCase());
+      const av = b.avatar && /^https?:\/\//i.test(b.avatar)
+        ? `<img class="cp-v-ava" src="${esc(b.avatar)}" alt="">`
+        : `<span class="cp-v-ava fb">${esc(String(b.name || b.handle || '?').slice(0, 1).toUpperCase())}</span>`;
+      return `<button type="button" class="cp-v-chip${on ? ' on' : ''}" data-act="${esc(acts.select)}" data-v="${esc(b.handle)}" aria-pressed="${on ? 'true' : 'false'}" title="@${esc(b.handle)}">
+        <span class="cp-v-avawrap">${av}${hasCached ? '<i class="cp-v-dot" aria-hidden="true"></i>' : ''}</span>
+        <span class="cp-v-name">${esc(b.name || b.handle)}</span>
+      </button>`;
+    }).join('');
+    const addMoreChip = o.showAddMore === false
+      ? ''
+      : `<button type="button" class="cp-v-chip add" data-act="${esc(acts.goBm)}" title="${L('去对标库管理更多分身', 'Manage watchlist personas')}">+ ${L('对标', 'Watch')}</button>`;
+
+    const quickBoxOpen = Boolean(o.quickOpen);
+    const srcAuthor = String(o.sourceAuthor || '').replace(/^@+/, '').trim();
+    const srcAuthorInBm = Boolean(srcAuthor && bms.some((b) => String(b.handle || '').toLowerCase() === srcAuthor.toLowerCase()));
+    const quickAuthorBtn = srcAuthor && !srcAuthorInBm && acts.quickAuthor
+      ? `<button type="button" class="chip-xs" data-act="${esc(acts.quickAuthor)}" data-v="${esc(srcAuthor)}">${L(`用 @${srcAuthor} 作为分身`, `Use @${srcAuthor}`)}</button>`
+      : '';
+    const quickBoxHtml = quickBoxOpen
+      ? `<div class="cp-quick-voice-box">
+          <div class="cp-qv-row">
+            <input type="text" class="cp-quick-voice-inp" data-vp-quick-inp="${esc(scope)}" placeholder="${L('输入 @handle 设为分身并加入对标', 'Enter @handle to use as persona')}" value="${esc(o.quickDraft || '')}">
+            <button type="button" class="chip-xs pri" data-act="${esc(acts.quickSubmit)}">${L('设为分身', 'Use')}</button>
+          </div>
+          ${quickAuthorBtn ? `<div class="cp-qv-hint">${quickAuthorBtn}</div>` : ''}
+          ${o.quickError ? `<div class="bm-err">${esc(o.quickError)}</div>` : ''}
+        </div>`
+      : '';
+
+    let voiceMetaHtml = '';
+    if (activeVoiceBm) {
+      const samplePack = o.samplePack !== undefined
+        ? o.samplePack
+        : (B && typeof B.extractBenchmarkVoiceSamples === 'function'
+          ? B.extractBenchmarkVoiceSamples(activeVoiceBm, { now: m && m.now })
+          : null);
+      const fetchingVoice = Boolean(
+        o.syncing ||
+        (o.fetchingHandle && String(o.fetchingHandle).toLowerCase() === activeVoiceHandle.toLowerCase())
+      );
+      const cnt = samplePack ? samplePack.samples.length : 0;
+      const r7Cnt = samplePack ? samplePack.recent7dCount : 0;
+      let statusTxt = '';
+      if (fetchingVoice) {
+        statusTxt = L(`正在拉取 ${activeVoiceName} 近期推文…`, `Fetching ${activeVoiceName}'s posts…`);
+      } else if (cnt >= 5) {
+        const shownCnt = r7Cnt > 0 ? r7Cnt : cnt;
+        statusTxt = r7Cnt > 0
+          ? L(`参考 ${activeVoiceName} 近7天 ${shownCnt}条 · ${fmtAgo(activeVoiceBm.updatedAt, m.now)}`, `${shownCnt} posts from ${activeVoiceName} (7d) · ${fmtAgo(activeVoiceBm.updatedAt, m.now)}`)
+          : L(`参考 ${activeVoiceName} ${cnt}条 · ${fmtAgo(activeVoiceBm.updatedAt, m.now)}`, `${cnt} posts from ${activeVoiceName} · ${fmtAgo(activeVoiceBm.updatedAt, m.now)}`);
+      } else if (cnt > 0) {
+        statusTxt = L(`${activeVoiceName} 样本偏少（${cnt} 条），可点右侧刷新补齐`, `Low samples (${cnt}) for ${activeVoiceName} — refresh`);
+      } else {
+        statusTxt = L(`尚未缓存 ${activeVoiceName} 近期推文，写稿时自动拉取`, `No cached posts for ${activeVoiceName} — auto-fetches`);
+      }
+      const hasCard = Boolean(activeVoiceBm.styleCard && String(activeVoiceBm.styleCard.text || '').trim());
+      const styleBusy = Boolean(o.styleBusyHandle && String(o.styleBusyHandle).toLowerCase() === activeVoiceHandle.toLowerCase());
+      voiceMetaHtml = `<div class="cp-voice-meta">
+        <span class="cp-vm-txt" title="${esc(statusTxt)}">${esc(statusTxt)}</span>
+        <span class="cp-vm-acts">
+          ${acts.styleCard ? `<button type="button" class="cp-vm-pill${hasCard ? ' on' : ''}" data-act="${esc(acts.styleCard)}" data-v="${esc(activeVoiceHandle)}"${styleBusy ? ' disabled' : ''}>${styleBusy ? L('提炼中…', 'Distilling…') : (hasCard ? L('风格卡已启用', 'Style Card On') : L('提炼风格卡', 'Distill Card'))}</button>` : ''}
+          ${acts.refresh ? `<button type="button" class="cp-vm-ref${fetchingVoice ? ' spinning' : ''}" data-act="${esc(acts.refresh)}" data-v="${esc(activeVoiceHandle)}" title="${L('刷新该分身近期推文', 'Refresh recent posts')}"${fetchingVoice ? ' disabled' : ''}>${ICONS.sync}</button>` : ''}
+        </span>
+      </div>`;
+    }
+
+    const secCls = o.extraClass ? `cp-voice-sec ${esc(o.extraClass)}` : 'cp-voice-sec';
+    const labelTxt = o.label || L('写作分身', 'Writing Voice');
+    return `<div class="${secCls}" data-voice-picker="${esc(scope)}">
+      <div class="cp-voice-head">
+        <span class="cp-voice-lbl">${esc(labelTxt)}</span>
+        ${acts.quickToggle ? `<button type="button" class="cp-voice-quick" data-act="${esc(acts.quickToggle)}">${quickBoxOpen ? L('收起', 'Hide') : `+ ${L('临时 @账号', 'Quick @handle')}`}</button>` : ''}
+      </div>
+      ${quickBoxHtml}
+      <div class="cp-voice-strip">${selfChip}${bmChips}${addMoreChip}</div>
+      ${voiceMetaHtml}
+    </div>`;
+  }
+
+  function estimateReplyRows(txt) {
+    const raw = String(txt || '').replace(/\r\n?/g, '\n');
+    if (!raw.trim()) return 2;
+    let lines = 0;
+    for (const seg of raw.split('\n')) {
+      let units = 0;
+      for (let i = 0; i < seg.length; i++) {
+        units += seg.charCodeAt(i) > 0x7f ? 1 : 0.55;
+      }
+      lines += Math.max(1, Math.ceil(units / 20));
+    }
+    return Math.max(2, Math.min(4, lines));
+  }
+
   function renderCopilotParts(m, ui) {
     const cp = ui && ui.copilot;
     const isTimelineTrigger = Boolean(cp && cp.source && cp.source.sourceType === 'timeline');
     if (!cp || !cp.open || ui.showSettings || (!isTimelineTrigger && ui.collapsed)) return null;
     const src = cp.source || {};
-    const tpls = C ? C.TEMPLATES : [];
-    const activeTpl = cp.templateId || 'contrarian';
+    const isReplyMode = cp.mode === 'reply' || Boolean(src && src.isReply);
+    const isBreakdownMode = cp.mode === 'breakdown';
+    const srcText = (C && typeof C.pickSourceText === 'function')
+      ? C.pickSourceText(src, LANG)
+      : String(src.text || '');
+
+    if (isBreakdownMode) {
+      const ins = cp.insight || null;
+      const tierId = ins && ins.tier && VELOCITY_MASCOT_SVGS[ins.tier] ? ins.tier : 'sprout';
+      const tierSvg = VELOCITY_MASCOT_SVGS[tierId] || VELOCITY_MASCOT_SVGS.sprout;
+      const handleTag = src.authorHandle ? `@${String(src.authorHandle).replace(/^@+/, '')}` : '';
+      const bdTitle = handleTag ? L(`爆款拆解 · ${handleTag}`, `Viral Breakdown · ${handleTag}`) : L('爆款拆解', 'Viral Breakdown');
+      const velPill = ins
+        ? `<span class="cp-bd-pill t-${esc(tierId)}">${tierSvg}<span>${esc(ins.velocityLabel || '0/h')} · ${esc(String(ins.score != null ? ins.score : 0))}/100</span></span>`
+        : '';
+      const attrNote = ins && ins.attribution
+        ? `<div class="cp-bd-attr">${esc(ins.attribution)}${ins.tierMood ? ` · ${esc(ins.tierMood)}` : ''}</div>`
+        : '';
+      const srcPreview = srcText
+        ? `<div class="cp-src-preview cp-bd-src"><div class="cp-src-clamp">${esc(srcText)}</div></div>`
+        : '';
+      const headHtml = `<div class="cp-top cp-bd-top">
+          <div class="cp-bd-title-row">
+            <span class="cp-why">${esc(bdTitle)}</span>
+            ${velPill}
+          </div>
+          <button type="button" class="cp-x" data-act="copilot-close" title="${L('关闭', 'Close')}" aria-label="${L('关闭', 'Close')}">✕</button>
+        </div>
+        ${attrNote}
+        ${srcPreview}`;
+
+      const bd = cp.breakdown || null;
+      const bdItems = bd ? [
+        ['hook', '🎣', L('开头钩子', 'Opening Hook'), bd.hook],
+        ['why', '🔥', L('爆点归因', 'Why It Works'), bd.why],
+        ['formula', '📐', L('结构公式', 'Formula'), bd.formula],
+        ['reuse', '✨', L('可复用切入', 'Reusable Angle'), bd.reuse],
+      ].filter((x) => Boolean(x[3])) : [];
+
+      let mainHtml;
+      if (cp.loading) {
+        mainHtml = `<div class="cp-loading">
+          <div class="ld-edge-blur" aria-hidden="true"><div class="ld-edge"></div></div>
+          <div class="ld-edge ld-edge-crisp" aria-hidden="true"></div>
+          <div class="ld-copy"><span class="cp-spin" aria-hidden="true"></span><span>${L('小精灵正在拆解爆款结构…', 'Spirit is dissecting this post…')}</span></div>
+        </div>`;
+      } else if (cp.error && !bdItems.length) {
+        mainHtml = `<div class="cp-err">
+          <div>${esc(cp.error)}</div>
+          <div class="cp-err-acts">
+            ${cp.needWarmup ? `<a class="chip-xs pri" href="https://x.com/i/grok" target="_blank" rel="noopener">${L('打开一次 Grok', 'Open Grok once')}</a>` : ''}
+            <button type="button" class="chip-xs" data-act="settings">${L('切到自定义 API', 'Use Custom API')}</button>
+            <button type="button" class="chip-xs" data-act="copilot-breakdown-regen">${L('重试', 'Retry')}</button>
+          </div>
+        </div>`;
+      } else {
+        const cardsHtml = bdItems.length
+          ? bdItems.map(([k, ic, label, content]) => `<div class="cp-bd-card k-${esc(k)}">
+              <div class="cp-bd-k">${ic} <span>${esc(label)}</span></div>
+              <div class="cp-bd-v">${esc(content)}</div>
+            </div>`).join('')
+          : (bd && bd.raw
+            ? `<div class="cp-bd-card"><div class="cp-bd-v">${esc(bd.raw)}</div></div>`
+            : `<div class="cp-bd-card"><div class="cp-bd-v">${esc(L('暂无拆解结果', 'No breakdown yet'))}</div></div>`);
+        const hasBd = Boolean(bdItems.length || (bd && bd.raw));
+        mainHtml = `<div class="cp-bd-cards">${cardsHtml}</div>
+          ${renderCopilotGrokQuotaNotice(m)}
+          ${cp.fillNote ? `<div class="cp-note${cp.fillNoteKind === 'err' ? ' err' : ''}">${esc(cp.fillNote)}</div>` : ''}
+          <div class="cp-foot-stack">
+            <div class="cp-foot-pri">
+              <button type="button" class="cp-btn sec" data-act="copilot-breakdown-copy"${hasBd ? '' : ' disabled'}>${L('复制拆解', 'Copy')}</button>
+              <button type="button" class="cp-btn pri" data-act="copilot-breakdown-to-draft"${hasBd ? '' : ' disabled'}>${L('✨ 按这套路帮我写稿', '✨ Draft with this formula')}</button>
+            </div>
+            <div class="cp-foot-sub cp-foot-sub-end">
+              <button type="button" class="cp-mute-act" data-act="copilot-breakdown-regen">${L('重新拆解', 'Re-analyze')}</button>
+            </div>
+          </div>`;
+      }
+
+      return { headHtml, ideaHtml: '', personaHtml: '', mainHtml, isCasting: Boolean(cp.loading), castCardHtml: '', hasVoiceCard: false };
+    }
+
+    const modeKey = isReplyMode ? 'reply' : 'post';
+    const isFreeWrite = !isReplyMode && (Boolean(cp.freeWrite) || !String(srcText || '').trim());
+
+    const bms = (m.benchmarks && Array.isArray(m.benchmarks.list)) ? m.benchmarks.list : [];
+    const rawVoiceHandle = String(cp.voiceHandle || '').replace(/^@+/, '').trim();
+    const activeVoiceBm = rawVoiceHandle
+      ? bms.find((b) => b && String(b.handle || '').toLowerCase() === rawVoiceHandle.toLowerCase()) || null
+      : null;
+    const activeVoiceHandle = activeVoiceBm ? activeVoiceBm.handle : '';
+    const samplePack = activeVoiceBm && B && typeof B.extractBenchmarkVoiceSamples === 'function'
+      ? B.extractBenchmarkVoiceSamples(activeVoiceBm, { now: m.now, excludeTweetId: src.id })
+      : null;
+    const activeVoiceName = activeVoiceBm ? (activeVoiceBm.name || activeVoiceBm.handle) : '';
+
+    const tpls = (C && typeof C.getTemplatesForMode === 'function')
+      ? C.getTemplatesForMode(modeKey)
+      : (C ? C.TEMPLATES : []);
+    const activeTpl = cp.templateId || (isReplyMode ? 'witty' : (activeVoiceBm ? 'voice_native' : 'contrarian'));
     const activeTplObj = (C && typeof C.getTemplate === 'function')
-      ? C.getTemplate(activeTpl)
+      ? C.getTemplate(activeTpl, modeKey)
       : tpls.find((t) => t.id === activeTpl);
     const activeTplLabel = activeTplObj ? (LANG === 'en' ? activeTplObj.en : activeTplObj.zh) : activeTpl;
     const drafts = Array.isArray(cp.drafts) ? cp.drafts : [];
@@ -1655,37 +3111,186 @@
       ? C.normalizeIdea
       : (s) => String(s || '').replace(/\r\n?/g, '\n').trim();
     const ideaVal = String(cp.idea || '');
+    const isFromBreakdown = !isReplyMode && Boolean(cp.fromBreakdown);
+    const needTopic = isFromBreakdown || isFreeWrite;
+    const topicVal = String(cp.topic || '');
+    const normalizeTopicFn = C && typeof C.normalizeTopic === 'function'
+      ? C.normalizeTopic
+      : (s) => String(s || '').replace(/\s+/g, ' ').trim();
+    const draftCache = cp.draftCache && typeof cp.draftCache === 'object' ? cp.draftCache : {};
+    const cachedVoiceSet = new Set();
+    for (const k of Object.keys(draftCache)) {
+      const parts = k.split('|');
+      if (parts.length >= 2) cachedVoiceSet.add(parts[1]);
+    }
+    const pendingVoiceSwitch = Boolean(
+      cp.generatedTemplateId &&
+      String(cp.generatedVoiceHandle || '').toLowerCase() !== String(activeVoiceHandle || '').toLowerCase()
+    );
     const pendingTplSwitch = Boolean(cp.generatedTemplateId && cp.generatedTemplateId !== activeTpl);
+    const pendingTopicChange = Boolean(needTopic && cp.generatedTemplateId && normalizeTopicFn(topicVal) !== normalizeTopicFn(cp.generatedTopic));
     const pendingIdeaChange = Boolean(cp.generatedTemplateId && normalizeIdeaFn(ideaVal) !== normalizeIdeaFn(cp.generatedIdea));
-    const pendingParamsChange = pendingTplSwitch || pendingIdeaChange;
+    const pendingParamsChange = pendingVoiceSwitch || pendingTplSwitch || pendingTopicChange || pendingIdeaChange;
 
-    const headline = isPreGen
-      ? (src.authorHandle
-        ? L(`基于 @${src.authorHandle} 这条，选风格并给个思路：`, `Pick a style & optional angle for @${src.authorHandle}'s post:`)
-        : L('选好风格并输入创作思路，让小精灵来写：', 'Pick a style & optional angle to start drafting:'))
-      : (cp.reason
-        ? cp.reason
+    let headline;
+    if (isPreGen) {
+      if (isFromBreakdown) {
+        if (activeVoiceBm) {
+          headline = src.authorHandle
+            ? L(`用「${activeVoiceName}」风格，套用 @${src.authorHandle} 的爆款套路：`, `Apply @${src.authorHandle}'s formula in ${activeVoiceName}'s voice:`)
+            : L(`用「${activeVoiceName}」风格套用爆款套路：`, `Apply this viral formula in ${activeVoiceName}'s voice:`);
+        } else {
+          headline = src.authorHandle
+            ? L(`套用 @${src.authorHandle} 的爆款套路，填好选题开写：`, `Apply @${src.authorHandle}'s formula to your topic:`)
+            : L('套用这条爆款套路，填好选题开写：', 'Apply this viral formula to your topic:');
+        }
+      } else if (!isReplyMode && src.sourceType === 'formula-topic') {
+        headline = activeVoiceBm
+          ? L(`按近期爆款公式，用「${activeVoiceName}」风格写这条选题：`, `Draft this topic with your formula in ${activeVoiceName}'s voice:`)
+          : L('已按爆款公式填入选题，可直接微调后开写：', 'Topic pre-filled from your formula — tweak or start drafting:');
+      } else if (activeVoiceBm) {
+        if (isReplyMode) {
+          headline = src.authorHandle
+            ? L(`用「${activeVoiceName}」的口吻回复 @${src.authorHandle} 这条：`, `Reply to @${src.authorHandle} in ${activeVoiceName}'s voice:`)
+            : L(`用「${activeVoiceName}」的口吻回复：`, `Reply in ${activeVoiceName}'s voice:`);
+        } else if (isFreeWrite) {
+          headline = L(`用「${activeVoiceName}」的近期风格直接写一条：`, `Draft a post in ${activeVoiceName}'s recent voice:`);
+        } else if (src.isAutoPeek) {
+          headline = L(`刚刷到一条起势热帖（${fmtCount(src.views)} 曝光），用「${activeVoiceName}」风格借势写一条？`, `Spotted a rising post (${fmtCount(src.views)} views) — draft it in ${activeVoiceName}'s voice?`);
+        } else {
+          headline = src.authorHandle
+            ? L(`用「${activeVoiceName}」的近期风格改写 @${src.authorHandle} 这条：`, `Rewrite @${src.authorHandle}'s post in ${activeVoiceName}'s voice:`)
+            : L(`用「${activeVoiceName}」的近期风格写一条：`, `Draft in ${activeVoiceName}'s recent voice:`);
+        }
+      } else {
+        headline = isReplyMode
+          ? (src.authorHandle
+            ? L(`针对 @${src.authorHandle} 这条回复，选个回应风格：`, `Pick a reply style for @${src.authorHandle}'s comment:`)
+            : L('选好回复风格并输入思路，让小精灵帮你想几条：', 'Pick a reply style & optional angle:'))
+          : (src.isAutoPeek
+            ? L(`刚刷到一条起势热帖（${fmtCount(src.views)} 曝光），要不要顺手借势写一条？`, `Spotted a rising post (${fmtCount(src.views)} views) — want to draft a take?`)
+            : (src.authorHandle
+              ? L(`基于 @${src.authorHandle} 这条，选风格并给个思路：`, `Pick a style & optional angle for @${src.authorHandle}'s post:`)
+              : L('选好风格并输入创作思路，让小精灵来写：', 'Pick a style & optional angle to start drafting:')));
+      }
+    } else if (cp.loading) {
+      if (cp.voiceSyncing && activeVoiceBm) {
+        headline = L(`正在拉取「${activeVoiceName}」近期推文并起草…`, `Fetching ${activeVoiceName}'s recent posts…`);
+      } else if (activeVoiceBm) {
+        headline = isReplyMode
+          ? L(`正在用「${activeVoiceName}」的口吻生成回复：`, `Drafting replies in ${activeVoiceName}'s voice:`)
+          : L(`正在用「${activeVoiceName}」的风格写稿：`, `Drafting in ${activeVoiceName}'s voice:`);
+      } else {
+        headline = isReplyMode
+          ? (src.authorHandle ? L(`正在回复 @${src.authorHandle}：`, `Replying to @${src.authorHandle}:`) : L('正在生成回复：', 'Drafting replies:'))
+          : (src.authorHandle ? L(`正在基于 @${src.authorHandle} 写稿：`, `Drafting from @${src.authorHandle}:`) : L('正在写稿：', 'Drafting posts:'));
+      }
+    } else if (cp.reason) {
+      headline = cp.reason;
+    } else if (isFromBreakdown) {
+      headline = activeVoiceBm
+        ? L(`已用「${activeVoiceName}」风格套用爆款公式写好 3 个方向：`, `Drafted 3 angles with this formula in ${activeVoiceName}'s voice:`)
+        : L('已按爆款公式围绕你的选题草拟好 3 个方向：', 'Drafted 3 angles on your topic using this formula:');
+    } else if (activeVoiceBm) {
+      headline = isReplyMode
+        ? L(`已用「${activeVoiceName}」的近期口吻草拟好回复：`, `Drafted replies in ${activeVoiceName}'s voice:`)
+        : (isFreeWrite
+          ? L(`已用「${activeVoiceName}」的近期风格写好 3 个方向：`, `Drafted 3 angles in ${activeVoiceName}'s voice:`)
+          : L(`已用「${activeVoiceName}」的近期风格改写完成：`, `Rewritten in ${activeVoiceName}'s recent voice:`));
+    } else {
+      headline = isReplyMode
+        ? L(`结合你的说话口吻，针对 @${src.authorHandle || ''} 这条回复草拟好了：`, `Drafted replies in your voice for @${src.authorHandle || ''}:`)
         : (src.isAutoPeek
           ? L(`刚起势 ${fmtCount(src.views)} 曝光，跟你历史爆款很搭，顺手草拟了一条：`, `Rising fast (${fmtCount(src.views)} views) & matches your past hits — drafted a take:`)
-          : L(`结合你的历史爆款风格，基于 @${src.authorHandle || ''} 这条草拟好了：`, `Drafted in your voice based on @${src.authorHandle || ''}'s post:`)));
+          : L(`结合你的历史爆款风格，基于 @${src.authorHandle || ''} 这条草拟好了：`, `Drafted in your voice based on @${src.authorHandle || ''}'s post:`));
+    }
 
-    const srcText = (C && typeof C.pickSourceText === 'function')
-      ? C.pickSourceText(src, LANG)
-      : String(src.text || '');
-    const srcPreviewHtml = isPreGen && srcText
-      ? `<div class="cp-src-preview">${esc(srcText)}</div>`
+    const threadCtxList = isReplyMode && Array.isArray(src.threadContext) ? src.threadContext : [];
+    const parentCtx = threadCtxList.length ? threadCtxList[0] : null;
+    const parentText = parentCtx
+      ? ((C && typeof C.pickSourceText === 'function') ? C.pickSourceText(parentCtx, LANG) : String(parentCtx.text || ''))
       : '';
+    const parentLabel = parentCtx && parentCtx.authorHandle
+      ? L(`原帖 @${String(parentCtx.authorHandle).replace(/^@+/, '')}：`, `Original @${String(parentCtx.authorHandle).replace(/^@+/, '')}: `)
+      : L('原帖：', 'Original: ');
 
-    const tplCards = tpls.map((t) => {
+    let srcPreviewHtml = '';
+    if (isPreGen) {
+      if (isReplyMode && parentText) {
+        srcPreviewHtml = `<div class="cp-src-preview cp-src-with-parent">
+          <div class="cp-src-node cp-src-parent" title="${esc(parentText)}">
+            <div class="cp-src-rail" aria-hidden="true"><span class="cp-src-dot"></span>${srcText ? '<span class="cp-src-line"></span>' : ''}</div>
+            <div class="cp-src-body"><span class="cp-src-who">${esc(parentLabel)}</span><span class="cp-src-txt">${esc(parentText)}</span></div>
+          </div>
+          ${srcText ? `<div class="cp-src-node cp-src-reply">
+            <div class="cp-src-rail" aria-hidden="true"><span class="cp-src-dot on"></span></div>
+            <div class="cp-src-body"><span class="cp-src-txt">${esc(srcText)}</span></div>
+          </div>` : ''}
+        </div>`;
+      } else if (srcText) {
+        srcPreviewHtml = `<div class="cp-src-preview"><div class="cp-src-clamp">${esc(srcText)}</div>${isReplyMode && cp.contextLoading ? `<div class="cp-src-hint">${L('正在关联原帖上下文…', 'Loading original post context…')}</div>` : ''}</div>`;
+      } else if (isReplyMode && cp.contextLoading) {
+        srcPreviewHtml = `<div class="cp-src-preview"><span class="cp-src-hint">${L('正在关联原帖上下文…', 'Loading original post context…')}</span></div>`;
+      }
+    } else if (isReplyMode && parentText) {
+      const compactParent = `${parentLabel}${parentText.replace(/\s+/g, ' ').trim()}`;
+      srcPreviewHtml = `<div class="cp-parent-chip" title="${esc(compactParent)}"><i class="cp-parent-dot" aria-hidden="true"></i><span class="cp-parent-chip-txt">${esc(L(`已关联${compactParent}`, `Context · ${compactParent}`))}</span></div>`;
+    }
+
+    const voiceSectionHtml = renderVoicePicker(m, {
+      scope: 'copilot',
+      label: L('写作分身', 'Writing Voice'),
+      selectedHandle: activeVoiceHandle,
+      activeVoiceBm,
+      samplePack,
+      cachedVoiceSet,
+      quickOpen: Boolean(cp.quickVoiceOpen),
+      quickDraft: cp.quickVoiceDraft || '',
+      quickError: cp.quickVoiceError || '',
+      sourceAuthor: src.authorHandle || '',
+      syncing: Boolean(cp.voiceSyncing),
+      fetchingHandle: ui.bmFetchingHandle,
+      styleBusyHandle: ui.bmStyleBusyHandle,
+    });
+
+    const buildTplCard = (t) => {
       const on = activeTpl === t.id;
       const ic = copilotTplIconUrl(t);
       const lb = LANG === 'en' ? t.en : t.zh;
       const tip = LANG === 'en' ? t.descEn : t.descZh;
       return `<button type="button" class="cp-tpl${on ? ' on' : ''}" data-act="copilot-tpl" data-v="${t.id}" aria-pressed="${on ? 'true' : 'false'}" title="${esc(tip || lb)}">${ic ? `<img class="cp-tpl-ic" src="${esc(ic)}" alt="" aria-hidden="true">` : ''}<span class="cp-tpl-lb">${esc(lb)}</span></button>`;
-    }).join('');
-    const pendingBarText = pendingTplSwitch
-      ? L(`已选「${activeTplLabel}」，点击重新生成`, `"${activeTplLabel}" selected — regenerate`)
-      : L('创作思路已更新，点击重新生成', 'Direction updated — regenerate');
+    };
+
+    let tplRowHtml = '';
+    if (activeVoiceBm && !isReplyMode && C && C.VOICE_NATIVE_TEMPLATE) {
+      const nativeTpl = C.VOICE_NATIVE_TEMPLATE;
+      const nativeOn = activeTpl === nativeTpl.id;
+      const nativeLb = LANG === 'en' ? nativeTpl.en : nativeTpl.zh;
+      const nativeTip = LANG === 'en' ? nativeTpl.descEn : nativeTpl.descZh;
+      const nativeAva = activeVoiceBm.avatar && /^https?:\/\//i.test(activeVoiceBm.avatar)
+        ? `<span class="cp-tpl-ic cp-tpl-native-ic"><img src="${esc(activeVoiceBm.avatar)}" alt="" aria-hidden="true"><span class="cp-tpl-native-spark" aria-hidden="true">✦</span></span>`
+        : `<span class="cp-tpl-ic cp-tpl-native-ic fb" aria-hidden="true">${ICONS.sparkle}</span>`;
+      const nativeCard = `<button type="button" class="cp-tpl native${nativeOn ? ' on' : ''}" data-act="copilot-tpl" data-v="${nativeTpl.id}" aria-pressed="${nativeOn ? 'true' : 'false'}" title="${esc(nativeTip)}">${nativeAva}<span class="cp-tpl-lb">${esc(nativeLb)}</span></button>`;
+      const otherCards = tpls.map(buildTplCard).join('');
+      tplRowHtml = `<div class="cp-tpl-voice-row" role="group" aria-label="${esc(L('选择写作风格', 'Choose writing style'))}">${nativeCard}${otherCards}</div>`;
+    } else {
+      const tplCards = tpls.map(buildTplCard).join('');
+      tplRowHtml = `<div class="cp-tpl-row" role="group" aria-label="${esc(isReplyMode ? L('选择回复风格', 'Choose reply style') : L('选择写作风格', 'Choose writing style'))}">${tplCards}</div>`;
+    }
+
+    let pendingBarText = '';
+    if (pendingVoiceSwitch) {
+      const targetVoiceLabel = activeVoiceBm ? activeVoiceName : L('我的风格', 'My Voice');
+      pendingBarText = L(`已切到「${targetVoiceLabel}」，点击用新风格重写`, `Switched to "${targetVoiceLabel}" — regenerate`);
+    } else if (pendingTplSwitch) {
+      pendingBarText = L(`已选「${activeTplLabel}」，点击重新生成`, `"${activeTplLabel}" selected — regenerate`);
+    } else if (pendingTopicChange) {
+      pendingBarText = L('创作选题已更新，点击重新生成', 'Topic updated — regenerate');
+    } else {
+      pendingBarText = isReplyMode
+        ? L('回复思路已更新，点击重新生成', 'Reply angle updated — regenerate')
+        : L('创作思路已更新，点击重新生成', 'Direction updated — regenerate');
+    }
     const pendingBar = pendingParamsChange
       ? `<div class="cp-tpl-pending" role="status">
           <span class="cp-tpl-pending-txt">${esc(pendingBarText)}</span>
@@ -1696,10 +3301,16 @@
     let bodyHtml;
     if (isPreGen) {
       bodyHtml = '';
-    } else if (cp.loading && !items.length) {
-      const loadingCopy = normalizeIdeaFn(ideaVal)
-        ? L('蓝V小精灵正在结合你的思路起草 3 个版本…', 'Drafting 3 versions around your direction…')
-        : L('蓝V小精灵正在起草 3 个不同方向…', 'Drafting 3 angles in your voice…');
+    } else if (cp.loading) {
+      const loadingCopy = cp.voiceSyncing && activeVoiceBm
+        ? L(`正在拉取 ${activeVoiceName} 近期推文…`, `Fetching ${activeVoiceName}'s posts…`)
+        : (isReplyMode && cp.contextLoading
+          ? L('正在读取原帖上下文…', 'Fetching original post context…')
+          : (isReplyMode
+            ? L('正在生成回复…', 'Drafting replies…')
+            : (activeVoiceBm
+              ? L(`正在用「${activeVoiceName}」风格起草…`, `Drafting in ${activeVoiceName}'s voice…`)
+              : L('正在生成草稿…', 'Drafting posts…'))));
       bodyHtml = `<div class="cp-loading">
         <div class="ld-edge-blur" aria-hidden="true"><div class="ld-edge"></div></div>
         <div class="ld-edge ld-edge-crisp" aria-hidden="true"></div>
@@ -1710,6 +3321,7 @@
         <div>${esc(cp.error)}</div>
         <div class="cp-err-acts">
           ${cp.needWarmup ? `<a class="chip-xs pri" href="https://x.com/i/grok" target="_blank" rel="noopener">${L('打开一次 Grok', 'Open Grok once')}</a>` : ''}
+          ${activeVoiceBm ? `<button type="button" class="chip-xs" data-act="copilot-voice" data-v="">${L('切回我的风格', 'Switch to My Voice')}</button>` : ''}
           <button type="button" class="chip-xs" data-act="settings">${L('切到自定义 API', 'Use Custom API')}</button>
           <button type="button" class="chip-xs" data-act="copilot-regen">${L('重试', 'Retry')}</button>
         </div>
@@ -1721,26 +3333,36 @@
         const tag = angleText
           ? L(`方向 ${i + 1} · ${angleText}`, `Angle ${i + 1} · ${angleText}`)
           : L(`方向 ${i + 1}`, `Angle ${i + 1}`);
+        const cardRows = isReplyMode ? estimateReplyRows(txt) : 9;
+        const cardPh = isReplyMode
+          ? L('可在这里直接微调回复…', 'Edit reply before sending…')
+          : L('可在这里直接微调草稿…', 'Edit draft before posting…');
         return `<div class="cp-draft-card${on ? ' on' : ''}" data-act="copilot-pick" data-v="${i}">
           <div class="cp-dc-head">
             <span class="cp-dc-tag">${esc(tag)}</span>
             <span class="cp-dc-pick">${on ? L('✓ 已选中', '✓ Selected') : L('点击选中', 'Select')}</span>
           </div>
-          <textarea class="cp-text" data-draft-idx="${i}" rows="9" placeholder="${L('可在这里直接微调草稿…', 'Edit draft before posting…')}">${esc(txt || '')}</textarea>
+          <textarea class="cp-text" data-draft-idx="${i}" rows="${cardRows}" placeholder="${cardPh}">${esc(txt || '')}</textarea>
         </div>`;
       }).join('');
-      const dotsHtml = items.map((_, i) =>
-        `<button type="button" class="cp-dot${i === draftIdx ? ' on' : ''}" data-act="copilot-pick" data-v="${i}" aria-label="${esc(L(`切换到方向 ${i + 1}`, `Switch to angle ${i + 1}`))}" aria-pressed="${i === draftIdx ? 'true' : 'false'}"></button>`
-      ).join('');
-      const swipeTip = cp.loading
-        ? L(`正在生成第 ${Math.min(3, items.length + 1)}/3 个方向…`, `Drafting angle ${Math.min(3, items.length + 1)}/3…`)
-        : L(`右滑看 ${items.length} 个方向 · 点选发布`, `Swipe ${items.length} angles · Click to pick`);
-      const metaHtml = (items.length > 1 || cp.loading)
-        ? `<div class="cp-carousel-meta"><span class="cp-dots">${dotsHtml}</span><span class="cp-swipe-tip">${esc(swipeTip)}</span></div>`
-        : '';
-      bodyHtml = `<div class="cp-carousel${items.length > 1 ? ' multi' : ''}">${cardsHtml}</div>
+      let metaHtml = '';
+      if (isReplyMode) {
+        if (cachedVoiceSet.size >= 2 && items.length > 1) {
+          metaHtml = `<div class="cp-carousel-meta stack"><span class="cp-swipe-tip">${esc(L('点选任意回复 · 切换分身保留草稿', 'Pick a reply · Voices cached'))}</span></div>`;
+        }
+      } else if (items.length > 1) {
+        const dotsHtml = items.map((_, i) =>
+          `<button type="button" class="cp-dot${i === draftIdx ? ' on' : ''}" data-act="copilot-pick" data-v="${i}" aria-label="${esc(L(`切换到方向 ${i + 1}`, `Switch to angle ${i + 1}`))}" aria-pressed="${i === draftIdx ? 'true' : 'false'}"></button>`
+        ).join('');
+        const swipeTip = cachedVoiceSet.size >= 2
+          ? L(`右滑看 ${items.length} 个方向 · 切换分身保留草稿`, `Swipe ${items.length} angles · Voices cached`)
+          : L(`右滑看 ${items.length} 个方向 · 点选发布`, `Swipe ${items.length} angles · Click to pick`);
+        metaHtml = `<div class="cp-carousel-meta"><span class="cp-dots">${dotsHtml}</span><span class="cp-swipe-tip">${esc(swipeTip)}</span></div>`;
+      }
+      const carouselCls = isReplyMode ? 'cp-carousel stack' : `cp-carousel${items.length > 1 ? ' multi' : ''}`;
+      bodyHtml = `<div class="${carouselCls}">${cardsHtml}</div>
         ${metaHtml}
-        ${cp.fillNote ? `<div class="cp-note">${esc(cp.fillNote)}</div>` : ''}`;
+        ${cp.fillNote ? `<div class="cp-note${cp.fillNoteKind === 'err' ? ' err' : ''}">${esc(cp.fillNote)}</div>` : ''}`;
     }
 
     const maxLen = C && C.MAX_PERSONA_LEN ? C.MAX_PERSONA_LEN : 2000;
@@ -1768,14 +3390,31 @@
       </div>
     </div>`;
 
-    const maxIdeaLen = C && C.MAX_IDEA_LEN ? C.MAX_IDEA_LEN : 500;
-    const ideaHtml = `<div class="cp-idea-box">
+    const maxTopicLen = C && C.MAX_TOPIC_LEN ? C.MAX_TOPIC_LEN : 120;
+    const topicHtml = needTopic ? `<div class="cp-topic-box">
       <div class="cp-idea-head">
-        <span class="cp-idea-lbl">${L('创作思路方向', 'Your direction')}</span>
-        <span class="cp-idea-opt">${L('选填', 'Optional')}</span>
+        <span class="cp-idea-lbl">${L('创作选题', 'Topic')}</span>
+        <span class="cp-idea-opt req">${L('必填', 'Required')}</span>
+        <button type="button" class="cp-mute cp-topic-clr" data-act="copilot-topic-clear"${topicVal.trim() ? '' : ' style="display:none"'}>${L('清空', 'Clear')}</button>
+      </div>
+      <input type="text" class="cp-topic-inp" maxlength="${maxTopicLen}" value="${esc(topicVal)}" placeholder="${L('输入你想写的主题，如：GPT-6.3 发布、新产品上线', 'Topic to write about, e.g. GPT-6.3 launch')}">
+    </div>` : '';
+
+    const maxIdeaLen = C && C.MAX_IDEA_LEN ? C.MAX_IDEA_LEN : 500;
+    const ideaLbl = isReplyMode ? L('回复思路方向', 'Reply direction') : L('创作思路方向', 'Your direction');
+    const ideaBadge = `<span class="cp-idea-opt">${L('选填', 'Optional')}</span>`;
+    const ideaPh = isReplyMode
+      ? L('想幽默接梗、补充细节还是引导互动？写一句话或留空直接生成 3 条…', 'Share the point or vibe for your reply, or leave blank for 3 options…')
+      : (isFreeWrite
+        ? L('补充切入角度、亲身经历或重点观点；留空则按默认直接生成 3 个版本…', 'Optional angle, story, or key points; leave blank to auto-draft 3 angles…')
+        : L('写一句你想表达的观点、经历或切入角度；留空则按默认直接生成 3 个版本…', 'Share your take, story, or angle; leave blank to auto-draft 3 angles…'));
+    const ideaHtml = `${topicHtml}<div class="cp-idea-box">
+      <div class="cp-idea-head">
+        <span class="cp-idea-lbl">${ideaLbl}</span>
+        ${ideaBadge}
         <button type="button" class="cp-mute cp-idea-clr" data-act="copilot-idea-clear"${ideaVal.trim() ? '' : ' style="display:none"'}>${L('清空', 'Clear')}</button>
       </div>
-      <textarea class="cp-idea-inp" rows="${isPreGen ? 3 : 2}" maxlength="${maxIdeaLen}" placeholder="${L('写一句你想表达的观点、经历或切入角度；留空则按默认直接生成 3 个版本…', 'Share your take, story, or angle; leave blank to auto-draft 3 angles…')}">${esc(ideaVal)}</textarea>
+      <textarea class="cp-idea-inp" rows="${isPreGen ? 3 : 2}" maxlength="${maxIdeaLen}" placeholder="${ideaPh}">${esc(ideaVal)}</textarea>
     </div>`;
 
     const headHtml = `<div class="cp-top">
@@ -1783,31 +3422,79 @@
         <button type="button" class="cp-x" data-act="copilot-close" title="${L('关闭', 'Close')}" aria-label="${L('关闭', 'Close')}">✕</button>
       </div>
       ${srcPreviewHtml}
-      <div class="cp-tpl-row" role="group" aria-label="${esc(L('选择写作风格', 'Choose writing style'))}">${tplCards}</div>
+      ${voiceSectionHtml}
+      ${tplRowHtml}
       ${pendingBar}`;
     const personaHtml = `${personaBar}${personaDrawer}`;
-    const footRightHtml = isPreGen
-      ? `<button type="button" class="cp-btn pri" data-act="copilot-start">${L('✨ 开始写稿', '✨ Start drafting')}</button>`
-      : `${pendingParamsChange
-        ? `<button type="button" class="cp-btn sec" data-act="copilot-tpl-regen">${L('重新生成', 'Regenerate')}</button>`
-        : `<button type="button" class="cp-btn sec" data-act="copilot-regen"${cp.loading ? ' disabled' : ''}>${L('换个角度', 'New angle')}</button>`}
-          <button type="button" class="cp-btn pri" data-act="copilot-fill"${!activeText || cp.loading ? ' disabled' : ''}>${ICONS.xLogo}<span>${L('发布到 X', 'Post to X')}</span></button>`;
-    const mainHtml = `${bodyHtml}<div class="cp-foot">
-        <div class="cp-foot-left">
-          <button type="button" class="cp-mute" data-act="copilot-mute">${L('今日免打扰', 'Mute today')}</button>
-        </div>
-        <div class="cp-foot-right">
-          ${footRightHtml}
-        </div>
-      </div>`;
-    return { headHtml, ideaHtml, personaHtml, mainHtml };
+    const startBtnLabel = isReplyMode ? L('✨ 生成回复', '✨ Draft replies') : L('✨ 开始写稿', '✨ Start drafting');
+    const startDisabled = needTopic && !normalizeTopicFn(topicVal) ? ' disabled' : '';
+    const fillBtnLabel = isReplyMode ? L('填入回复', 'Fill reply') : L('填入到 X', 'Fill in X');
+    const pubBtnLabel = cp.publishing
+      ? (isReplyMode ? L('正在回复…', 'Replying…') : L('正在发布…', 'Posting…'))
+      : (isReplyMode ? L('一键回复', '1-Click Reply') : L('一键 X 发布', '1-Click Post'));
+    const actionDisabled = !activeText || cp.loading || cp.publishing;
+    const isLowFreq = Boolean(m && m.settings && m.settings.copilotPeekFreq === 'low');
+    const muteOpen = Boolean(cp.muteMenuOpen);
+    const muteBtnHtml = `<div class="cp-mute-wrap">
+      <button type="button" class="cp-mute cp-mute-bell${muteOpen ? ' open' : ''}" data-act="copilot-mute-toggle" aria-haspopup="menu" aria-expanded="${muteOpen ? 'true' : 'false'}">${ICONS.bellOff}<span>${L('今日免打扰', 'Mute today')}</span><span class="cp-mute-chev" aria-hidden="true">▾</span></button>
+      ${muteOpen ? `<div class="cp-mute-menu" role="menu">
+        <button type="button" class="cp-mm-item" role="menuitem" data-act="copilot-snooze" data-v="today"><b>${L('今日暂时不需要', 'Not needed today')}</b><span>${L('今天不再主动弹出，明天自动恢复', 'Pause auto-pop until tomorrow')}</span></button>
+        <button type="button" class="cp-mm-item" role="menuitem" data-act="copilot-snooze" data-v="2h"><b>${L('2 小时内别打扰', 'Pause for 2 hours')}</b><span>${L('先专注刷推，2 小时后再提醒', 'Take a 2-hour break')}</span></button>
+        <button type="button" class="cp-mm-item" role="menuitem" data-act="copilot-peek-freq" data-v="${isLowFreq ? 'normal' : 'low'}"><b>${isLowFreq ? L('恢复正常频率', 'Restore normal frequency') : L('减少出现频率', 'Show less often')}</b><span>${isLowFreq ? L('当前已调低 · 恢复后及时提醒热帖', 'Currently low · resume normal alerts') : L('每天最多 1 次，仅大爆点提醒', 'Max 1/day, major hits only')}</span></button>
+        <div class="cp-mm-sep" aria-hidden="true"></div>
+        <button type="button" class="cp-mm-item is-off" role="menuitem" data-act="copilot-peek-off"><b>${L('关闭自动弹出', 'Turn off auto-pop')}</b><span>${L('之后仍可随时点推文旁入口', 'Still available on tweets anytime')}</span></button>
+      </div>` : ''}
+    </div>`;
+    const footHtml = isPreGen
+      ? `<div class="cp-foot">
+          <div class="cp-foot-left">
+            ${muteBtnHtml}
+          </div>
+          <div class="cp-foot-right">
+            <button type="button" class="cp-btn pri" data-act="copilot-start"${startDisabled}>${startBtnLabel}</button>
+          </div>
+        </div>`
+      : `<div class="cp-foot-stack">
+          <div class="cp-foot-pri">
+            <button type="button" class="cp-btn sec" data-act="copilot-fill"${actionDisabled ? ' disabled' : ''}>${fillBtnLabel}</button>
+            <button type="button" class="cp-btn pri" data-act="copilot-publish"${actionDisabled ? ' disabled' : ''}>${ICONS.xLogo}<span>${pubBtnLabel}</span></button>
+          </div>
+          <div class="cp-foot-sub">
+            ${muteBtnHtml}
+            ${pendingParamsChange
+              ? `<button type="button" class="cp-mute-act" data-act="copilot-tpl-regen"${cp.loading || cp.publishing ? ' disabled' : ''}>${L('重新生成', 'Regenerate')}</button>`
+              : `<button type="button" class="cp-mute-act" data-act="copilot-regen"${cp.loading || cp.publishing ? ' disabled' : ''}>${L('换个角度', 'New angle')}</button>`}
+          </div>
+        </div>`;
+    const castCardAva = activeVoiceBm && activeVoiceBm.avatar && /^https?:\/\//i.test(activeVoiceBm.avatar)
+      ? `<img class="cp-cc-ava" src="${esc(activeVoiceBm.avatar)}" alt="">`
+      : (activeVoiceBm
+        ? `<span class="cp-cc-ava fb">${esc(String(activeVoiceName || activeVoiceHandle || '?').slice(0, 1).toUpperCase())}</span>`
+        : '');
+    const castCardHtml = activeVoiceBm
+      ? `<div class="cp-cast-card-inner">
+          <span class="cp-cc-spark" aria-hidden="true">✦</span>
+          <span class="cp-cc-badge" aria-hidden="true">${L('分身', 'Voice')}</span>
+          <span class="cp-cc-ava-ring">${castCardAva}</span>
+          <span class="cp-cc-name">${esc(activeVoiceName)}</span>
+          <span class="cp-cc-foil" aria-hidden="true"></span>
+        </div>`
+      : '';
+    const mainHtml = `${bodyHtml}${renderCopilotGrokQuotaNotice(m)}${footHtml}`;
+    return { headHtml, ideaHtml, personaHtml, mainHtml, isCasting: Boolean(cp.loading), castCardHtml, hasVoiceCard: Boolean(activeVoiceBm) };
   }
 
   function renderCopilotBubble(m, ui) {
     const parts = renderCopilotParts(m, ui);
     if (!parts) return '';
-    return `<div class="cp-bubble" role="dialog" aria-label="${L('蓝V小精灵草稿建议', 'XGuru draft suggestion')}" data-stop="1">
-      <div class="cp-mascot" aria-hidden="true">${MASCOT_CLOUD_SVG}</div>
+    const hasVoiceCard = Boolean(parts.hasVoiceCard);
+    const voiceCastCls = parts.isCasting && hasVoiceCard ? ' has-voice-cast' : '';
+    const castCls = parts.isCasting ? ' is-casting' : '';
+    const mascotCls = parts.isCasting ? ' casting' : '';
+    const cardCls = parts.isCasting && hasVoiceCard ? ' casting' : '';
+    return `<div class="cp-bubble${castCls}${voiceCastCls}" role="dialog" aria-label="${L('蓝V小精灵草稿建议', 'XGuru draft suggestion')}" data-stop="1">
+      <div class="cp-cast-card${cardCls}"${hasVoiceCard ? ' data-has-voice="1"' : ''} aria-hidden="true">${parts.castCardHtml || ''}</div>
+      <div class="cp-mascot${mascotCls}" aria-hidden="true">${MASCOT_CLOUD_SVG}</div>
       <div class="cp-slot-head">${parts.headHtml}</div>
       <div class="cp-slot-idea">${parts.ideaHtml}</div>
       <div class="cp-slot-persona">${parts.personaHtml}</div>
@@ -1841,10 +3528,11 @@
     ui = ui || {};
     if (m.lang) setLang(m.lang);
     const logo = logoHtml();
-    if (ui.celebrateModal && !ui.showSettings) {
+    const inSubView = !!(ui.showSettings || ui.showPro);
+    if (ui.celebrateModal && !inSubView) {
       return renderCelebrateModal(m, logo, ui);
     }
-    if (ui.onboardModal && !ui.showSettings) {
+    if (ui.onboardModal && !inSubView) {
       return renderOnboardingModal(m, logo);
     }
     if (ui.collapsed) {
@@ -1861,10 +3549,11 @@
         </a>`
       : '';
     let body;
-    let showTop = !ui.showSettings;
+    let showTop = !inSubView;
     const panelTab = (m.settings && m.settings.panelTab) || 'me';
-    const showTabs = !ui.showSettings && !m.analyticsLocked;
+    const showTabs = !inSubView && !m.analyticsLocked;
     if (ui.showSettings) body = renderSettings(m, ui);
+    else if (ui.showPro) body = renderProPanel(m, ui);
     else if (m.analyticsLocked) {
       body = renderPremiumLocked(m);
       showTop = false;
@@ -1892,15 +3581,24 @@
       body = renderOnboarding(m);
       showTop = false;
     }
-    const top = showTop ? `<div class="sep"></div>${renderTop(m)}` : '';
-    const acctBar = !ui.showSettings && !m.analyticsLocked ? renderAccountBar(m) : '';
+    const top = showTop ? `<div class="sep"></div>${renderTop(m, ui)}` : '';
+    const acctBar = !inSubView && !m.analyticsLocked ? renderAccountBar(m) : '';
     const tabsBar = showTabs ? renderPanelTabs(m) : '';
     const foot = renderFoot(m, ui);
     const hasAnyData = !!(m.hasOverview || m.hasOcr || m.hasPosts);
-    const skel = ui.syncing && !ui.showSettings && !hasAnyData && panelTab === 'me' ? renderSkeleton() : '';
+    const skel = ui.syncing && !inSubView && !hasAnyData && panelTab === 'me' ? renderSkeleton() : '';
     const whoText = m.displayName || ('@' + m.handle);
     const whoTitle = m.displayName ? `${m.displayName} (@${m.handle})` : `@${m.handle}`;
     const copilotHtml = ui.copilotInPortal ? '' : renderCopilotBubble(m, ui);
+    const isPro = !!(m.settings && m.settings.proActive);
+    let cardFoot = '';
+    if (ui.showSettings) cardFoot = renderSettingsFoot();
+    else if (ui.showPro) cardFoot = renderProFoot(m, ui);
+    else {
+      const subFoot = (!m.analyticsLocked && panelTab === 'benchmarks') ? renderBenchmarksFoot(m, ui) : '';
+      const proCloudStrip = renderProCloudStrip(m, ui);
+      cardFoot = `${subFoot}${proCloudStrip}${foot}`;
+    }
     return `<div class="card${ui.syncing ? ' is-syncing' : ''}">
       <div class="head" data-drag="1">
         <div class="head-id">
@@ -1911,8 +3609,10 @@
           </div>
         </div>
         <span class="tools">
-          ${!ui.showSettings && !m.analyticsLocked && (m.hasOverview || (m.earnings && m.earnings.total != null)) ? `<button type="button" class="icon-btn share-btn" data-act="share" title="${L('分享数据卡片', 'Share stats card')}" aria-label="${L('分享数据卡片', 'Share stats card')}">${ICONS.share}</button>` : ''}
-          <button type="button" class="icon-btn${ui.syncing ? ' spinning' : ''}" data-act="sync-now" title="${L('立即同步', 'Sync now')}" aria-label="${L('立即同步', 'Sync now')}">${ICONS.sync}</button>
+          ${!inSubView && !m.analyticsLocked && (m.hasOverview || (m.earnings && m.earnings.total != null)) ? `<button type="button" class="icon-btn share-btn" data-act="share" title="${L('分享数据卡片', 'Share stats card')}" aria-label="${L('分享数据卡片', 'Share stats card')}">${ICONS.share}</button>` : ''}
+          ${!inSubView && !m.analyticsLocked ? `<button type="button" class="icon-btn rg-head-btn${ui.replyGuard && ui.replyGuard.pendingCount > 0 ? ' has-dot' : ''}" data-act="reply-guard-open" title="${L('评论区巡检 · 批量起草回复', 'Reply Patrol · Batch draft comments')}" aria-label="${L('评论区巡检 · 批量起草回复', 'Reply Patrol · Batch draft comments')}">${ICONS.replyGuard}${ui.replyGuard && ui.replyGuard.pendingCount > 0 ? '<i class="rg-badge-dot" aria-hidden="true"></i>' : ''}</button>` : ''}
+          ${!ui.showSettings && !ui.showPro ? `<button type="button" class="icon-btn${ui.syncing ? ' spinning' : ''}" data-act="sync-now" title="${L('立即同步', 'Sync now')}" aria-label="${L('立即同步', 'Sync now')}">${ICONS.sync}</button>` : ''}
+          ${!ui.showPro ? `<button type="button" class="pro-head-btn${isPro ? ' is-pro' : ''}${ui.showPro ? ' active' : ''}" data-act="pro-panel" title="${L('XGuru Pro 会员权益', 'XGuru Pro Benefits')}" aria-label="${L('XGuru Pro 会员权益', 'XGuru Pro Benefits')}">${PRO_MASCOT_MINI_SVG}<span>${isPro ? 'Pro ✓' : 'Pro'}</span></button>` : ''}
           <button type="button" class="icon-btn${ui.showSettings ? ' active' : ''}" data-act="settings" title="${ui.showSettings ? L('返回面板', 'Back to panel') : L('设置', 'Settings')}" aria-label="${ui.showSettings ? L('返回面板', 'Back to panel') : L('设置', 'Settings')}">${ICONS.settings}</button>
           <button type="button" class="icon-btn" data-act="collapse" title="${L('收起', 'Collapse')}" aria-label="${L('收起', 'Collapse')}">${ICONS.collapse}</button>
         </span>
@@ -1923,7 +3623,7 @@
         <div class="content">${body}${top}</div>
         ${skel}
       </div>
-      ${ui.showSettings ? '' : foot}
+      ${cardFoot}
     </div>${copilotHtml}`;
   }
 
@@ -2059,7 +3759,7 @@
         [L('总曝光', 'Total views'), fmtCount(d.imp), key === 'imp'],
         shareStr && [L('蓝V占比', 'Verified share'), shareStr],
         diff != null && [L('较前日', 'vs prev day'), `${diff >= 0 ? '+' : ''}${Math.round(diff * 100)}%`],
-      ], L('按 UTC 日统计，供观察每日波动趋势', 'UTC daily breakdown for trend reference'));
+      ], L('供观察每日曝光波动趋势', 'Daily breakdown for trend reference'));
       const isPeak = i === g.peakIdx;
       const peakTag = isPeak ? `<span class="exp-chart-peak" style="top:${p.yPct.toFixed(2)}%">${fmtCount(g.rawMax)}</span>` : '';
       return `<div class="exp-chart-hit${isPeak ? ' is-peak' : ''}" data-tip="1" tabindex="0" style="left:${p.xPct.toFixed(2)}%">${tipHtml}<i class="exp-chart-vline" aria-hidden="true"></i><i class="exp-chart-dot" style="top:${p.yPct.toFixed(2)}%" aria-hidden="true"></i>${peakTag}</div>`;
@@ -2102,7 +3802,7 @@
       const xAxisHtml = sparseAxisHtml(hours, (pt) => fmtHour(pt.ts))
         .map((x) => x ? `<span style="left:${g.pts[x.i].xPct.toFixed(2)}%">${x.label}</span>` : '')
         .join('');
-      const headHtml = `<span class="exp-chart-t">${L('今日逐小时走势', 'Hourly trend (today)')}</span><span class="exp-chart-cap">${officialH ? L('总曝光 · 本地时间', 'Total views · local time') : L('每小时新增 · 本地记录', 'Hourly gains · local')}</span>`;
+      const headHtml = `<span class="exp-chart-t">${L('今日逐小时走势', 'Hourly trend (today)')}</span><span class="exp-chart-cap">${officialH ? L('总曝光 · 逐小时', 'Total views · hourly') : L('每小时新增 · 本地记录', 'Hourly gains · local')}</span>`;
       return renderWaveBox({ geo: g, headHtml, hitsHtml, xAxisHtml, dense: n > 12 });
     }
 
@@ -2154,6 +3854,7 @@
 
   function buildExposureModalData(m, state, ui) {
     if (m.lang) setLang(m.lang);
+    if (m.tz) setTimezone(m.tz);
     const st = state || {};
     const scope = st.scope === 'today' ? 'today' : '7d';
     const kind = st.kind === 'post' || st.kind === 'article' || st.kind === 'reply' ? st.kind : 'all';
@@ -2406,7 +4107,518 @@
     return { right, bottom };
   }
 
-  const api = { MASCOT_MINI_SVG, buildModel, render, renderCopilotBubble, renderCopilotParts, renderExposureModal, renderExposureModalInner, clampFloatingPos, fmtCount, fmtMoney, fmtDay, fmtAgo, esc, LINKS, STORE_ID, reviewUrl, resolveLang, setLang, L, brandName };
+  function rgReasonLabel(reason) {
+    if (reason === 'bot') return L('AI 机器人', 'AI bot');
+    if (reason === 'spam') return L('广告引流', 'Spam');
+    return L('不再回复', 'Blocked');
+  }
+
+  function rgProviderBadge(settings) {
+    const id = AB && typeof AB.resolveProviderId === 'function'
+      ? AB.resolveProviderId(settings)
+      : (settings && settings.aiProvider) || 'x-grok';
+    if (id === 'xguru-pro') return L('Pro 云端', 'Pro Cloud');
+    if (id === 'openai-compatible') return L('自定义 API', 'Custom API');
+    return 'X Grok';
+  }
+
+  function renderReplyGuardSettingsModal(m, ui) {
+    const s = m.settings || {};
+    const rgUi = (ui && ui.replyGuard) || {};
+    const rgWin = Number(s.replyGuardWindowHours) || 24;
+    const rgLimit = Number(s.replyGuardBatchLimit) || 5;
+    const rgFreq = s.replyGuardPeekFreq === 'low' ? 'low' : 'normal';
+    const winChoices = [[12, L('12 小时', '12h')], [24, L('24 小时', '24h')], [48, L('48 小时', '48h')], [168, L('7 天', '7d')]];
+    const batchChoices = [[3, L('3 条', '3')], [5, L('5 条', '5')], [8, L('8 条', '8')], [10, L('10 条', '10')]];
+    const freqChoices = [['normal', L('正常频率', 'Normal')], ['low', L('低打扰（每日最多 1 批）', 'Low (max 1/day)')]];
+    const voicePickerHtml = renderVoicePicker(m, {
+      scope: 'rg',
+      extraClass: 'rg-voice-sec',
+      label: L('回复风格分身', 'Reply Voice Persona'),
+      selectedHandle: s.replyGuardVoiceHandle || '',
+      quickOpen: Boolean(rgUi.quickVoiceOpen),
+      quickDraft: rgUi.quickVoiceDraft || '',
+      quickError: rgUi.quickVoiceError || '',
+      syncing: Boolean(rgUi.voiceSyncing),
+      fetchingHandle: ui && ui.bmFetchingHandle,
+      styleBusyHandle: ui && ui.bmStyleBusyHandle,
+      actions: {
+        select: 'rg-voice',
+        quickToggle: 'rg-quick-voice-toggle',
+        quickSubmit: 'rg-quick-voice-submit',
+        refresh: 'rg-voice-refresh',
+        styleCard: 'rg-style-card-open',
+        goBm: 'rg-go-bm',
+      },
+    });
+    const bl = Array.isArray(m.replyGuardBlacklist) ? m.replyGuardBlacklist : [];
+    const blChipsHtml = bl.length
+      ? `<div class="rg-bl-chips">${bl.map((item) => `<span class="rg-bl-chip"><b>@${esc(item.handle)}</b><em>${esc(rgReasonLabel(item.reason))}</em><button type="button" class="rg-bl-del" data-act="rg-bl-remove" data-v="${esc(item.handle)}" title="${L('移出黑名单', 'Remove')}" aria-label="${L('移出黑名单', 'Remove')}">×</button></span>`).join('')}</div>`
+      : `<div class="rg-bl-empty">${L('暂无拉黑账号；审查卡片点「不再回复」或下方添加都会自动过滤', 'No blocked accounts yet. Blocked bots and spam accounts are skipped automatically.')}</div>`;
+
+    return `<div class="exp-backdrop rg-backdrop" data-act="rg-settings-close">
+      <div class="rg-modal rg-set-modal" role="dialog" aria-modal="true" aria-label="${L('评论区巡检设置', 'Reply Patrol Settings')}" data-stop="1">
+        <div class="rg-head">
+          <div class="rg-title-row">
+            <div class="rg-title-main">
+              <span class="rg-head-mascot" aria-hidden="true">${MASCOT_MINI_SVG}</span>
+              <div>
+                <div class="rg-title">${L('评论区巡检设置', 'Reply Patrol Settings')}</div>
+                <div class="rg-sub">${L('调整未回复回看时间、单批起草数与免回复黑名单', 'Configure lookback window, batch size & blocklist')}</div>
+              </div>
+            </div>
+            <button type="button" class="exp-close" data-act="rg-settings-close" title="${L('关闭', 'Close')}" aria-label="${L('关闭', 'Close')}">✕</button>
+          </div>
+        </div>
+        <div class="rg-set-body">
+          <div class="rg-set-row">
+            <span class="rg-set-k">${L('未回复时间范围', 'Lookback window')}</span>
+            <div class="segs rg-segs">
+              ${winChoices.map(([v, label]) => `<button type="button" class="seg${rgWin === v ? ' on' : ''}" data-act="rg-set-opt" data-k="replyGuardWindowHours" data-v="${v}">${label}</button>`).join('')}
+            </div>
+          </div>
+          <div class="rg-set-row">
+            <span class="rg-set-k">${L('每次生成卡片数', 'Cards per batch')}</span>
+            <div class="segs rg-segs">
+              ${batchChoices.map(([v, label]) => `<button type="button" class="seg${rgLimit === v ? ' on' : ''}" data-act="rg-set-opt" data-k="replyGuardBatchLimit" data-v="${v}">${label}</button>`).join('')}
+            </div>
+          </div>
+          <div class="rg-set-row">
+            <span class="rg-set-k">${L('巡检提醒频率', 'Patrol frequency')}</span>
+            <div class="segs rg-segs">
+              ${freqChoices.map(([v, label]) => `<button type="button" class="seg${rgFreq === v ? ' on' : ''}" data-act="rg-set-opt" data-k="replyGuardPeekFreq" data-v="${v}">${label}</button>`).join('')}
+            </div>
+          </div>
+          ${voicePickerHtml}
+          <div class="rg-bl-box">
+            <div class="rg-bl-head">
+              <span>${L('免回复黑名单', 'Reply Blocklist')} <em>(${bl.length})</em></span>
+            </div>
+            ${blChipsHtml}
+            <div class="rg-bl-add">
+              <input type="text" class="set-inp rg-bl-inp" data-rg-bl-inp="1" placeholder="${L('输入 @handle 加入不再回复名单', '@handle to block')}">
+              <button type="button" class="chip-xs pri" data-act="rg-bl-add">${L('拉黑', 'Block')}</button>
+            </div>
+          </div>
+        </div>
+        <div class="rg-foot">
+          <button type="button" class="link-btn rg-foot-scan" data-act="rg-settings-scan">${L('立即巡检 →', 'Scan now →')}</button>
+          <button type="button" class="rg-send-btn" data-act="rg-settings-close">${L('完成', 'Done')}</button>
+        </div>
+      </div>
+    </div>`;
+  }
+
+  function renderReplyGuardPeek(m, ui) {
+    const rgUi = ui && ui.replyGuard;
+    if (!rgUi || !rgUi.peekOpen || rgUi.modalOpen || ui.showSettings || ui.showPro) return '';
+    const items = Array.isArray(rgUi.items) ? rgUi.items : [];
+    const total = items.length;
+    if (!total) return '';
+    const isLow = Boolean(m && m.settings && m.settings.replyGuardPeekFreq === 'low');
+    const muteOpen = Boolean(rgUi.muteMenuOpen);
+    const previewHandles = items.slice(0, 3).map((x) => `@${esc(x.authorHandle)}`).join(' · ');
+    const blFiltered = Number(rgUi.filteredBlacklistCount) || 0;
+    const muteBtnHtml = `<div class="cp-mute-wrap">
+      <button type="button" class="cp-mute cp-mute-bell${muteOpen ? ' open' : ''}" data-act="rg-mute-toggle" aria-haspopup="menu" aria-expanded="${muteOpen ? 'true' : 'false'}">${ICONS.bellOff}<span>${L('今日免打扰', 'Mute today')}</span><span class="cp-mute-chev" aria-hidden="true">▾</span></button>
+      ${muteOpen ? `<div class="cp-mute-menu" role="menu">
+        <button type="button" class="cp-mm-item" role="menuitem" data-act="rg-snooze" data-v="today"><b>${L('今日暂不巡检', 'Not needed today')}</b><span>${L('今天不再弹出巡检提醒，明天恢复', 'Pause patrol until tomorrow')}</span></button>
+        <button type="button" class="cp-mm-item" role="menuitem" data-act="rg-snooze" data-v="2h"><b>${L('2 小时后再查', 'Pause for 2 hours')}</b><span>${L('先专注其他事，2 小时后再提醒', 'Take a 2-hour break')}</span></button>
+        <button type="button" class="cp-mm-item" role="menuitem" data-act="rg-peek-freq" data-v="${isLow ? 'normal' : 'low'}"><b>${isLow ? L('恢复正常频率', 'Restore normal frequency') : L('减少巡检频率', 'Show less often')}</b><span>${isLow ? L('当前已调低 · 恢复后及时提醒', 'Currently low · resume normal alerts') : L('每天最多 1 批巡检提醒', 'Max 1 patrol alert per day')}</span></button>
+        <div class="cp-mm-sep" aria-hidden="true"></div>
+        <button type="button" class="cp-mm-item is-off" role="menuitem" data-act="rg-peek-off"><b>${L('关闭自动巡检', 'Turn off auto-scan')}</b><span>${L('仍可点顶栏图标随时手动巡检', 'Still available in header anytime')}</span></button>
+      </div>` : ''}
+    </div>`;
+
+    return `<div class="cp-bubble rg-peek" role="dialog" aria-label="${L('评论区待回复提醒', 'Reply Patrol Alert')}" data-stop="1">
+      <div class="cp-mascot" aria-hidden="true">${MASCOT_CLOUD_SVG}</div>
+      <div class="cp-top">
+        <span class="cp-why">${esc(L(`巡检到 ${total} 条未回复评论，已批量草拟好回复`, `Found ${total} unreplied comments — drafts ready`))}</span>
+        <button type="button" class="cp-x" data-act="rg-peek-close" title="${L('关闭', 'Close')}" aria-label="${L('关闭', 'Close')}">✕</button>
+      </div>
+      <div class="rg-peek-meta">
+        <span>${previewHandles}${total > 3 ? ` …` : ''}</span>
+        ${blFiltered > 0 ? `<em>${esc(L(`已过滤 ${blFiltered} 条黑名单`, `${blFiltered} blocked skipped`))}</em>` : ''}
+      </div>
+      <div class="cp-foot">
+        <div class="cp-foot-left">${muteBtnHtml}</div>
+        <div class="cp-foot-right">
+          <button type="button" class="cp-btn pri" data-act="rg-open-modal">${L('审查并批量回复 →', 'Review & Reply →')}</button>
+        </div>
+      </div>
+    </div>`;
+  }
+
+  function renderReplyGuardModal(m, ui) {
+    const rgUi = (ui && ui.replyGuard) || {};
+    const s = (m && m.settings) || {};
+    const winHours = Number(rgUi.windowHours || s.replyGuardWindowHours) || 24;
+    const winText = winHours >= 168 ? L('近 7 天', '7d') : L(`近 ${winHours}h`, `${winHours}h`);
+    const batchLimit = Number(s.replyGuardBatchLimit) || 5;
+    const items = Array.isArray(rgUi.items) ? rgUi.items : [];
+    const blFiltered = Number(rgUi.filteredBlacklistCount) || 0;
+    const isBusy = Boolean(rgUi.loading);
+    const isSending = Boolean(rgUi.sending);
+    const stopRequested = Boolean(rgUi.stopRequested);
+    const phase = String(rgUi.phase || '');
+    const providerLabelText = rgProviderBadge(s);
+    const rgBms = (m && m.benchmarks && Array.isArray(m.benchmarks.list)) ? m.benchmarks.list : [];
+    const rgVoiceRaw = String(s.replyGuardVoiceHandle || '').replace(/^@+/, '').trim();
+    const rgVoiceBm = rgVoiceRaw
+      ? rgBms.find((b) => b && String(b.handle || '').toLowerCase() === rgVoiceRaw.toLowerCase()) || null
+      : null;
+    const rgVoiceName = rgVoiceBm ? (rgVoiceBm.name || rgVoiceBm.handle) : '';
+    const isLow = s.replyGuardPeekFreq === 'low';
+    const muteOpen = Boolean(rgUi.muteMenuOpen);
+    const isSummon = !isBusy && !items.length && !rgUi.hasScanned && !rgUi.error;
+    const isCompact = !items.length;
+
+    let replyCount = 0;
+    let skipCount = 0;
+    let blCount = 0;
+    let sentCount = 0;
+    let pendingReplyCount = 0;
+    for (const it of items) {
+      if (it.sendStatus === 'sent') sentCount++;
+      if (it.decision === 'reply') {
+        replyCount++;
+        if (it.sendStatus !== 'sent') pendingReplyCount++;
+      } else if (it.decision === 'blacklist') {
+        blCount++;
+      } else {
+        skipCount++;
+      }
+    }
+
+    const subBar = isSummon ? '' : `<div class="rg-subbar">
+      <div class="rg-sub-info">
+        <span class="rg-chip">${esc(winText)}</span>
+        <span class="rg-chip is-brain">${esc(providerLabelText)}</span>
+        ${rgVoiceName ? `<span class="rg-chip is-voice">${esc(L(`分身：${rgVoiceName}`, `Voice: ${rgVoiceName}`))}</span>` : ''}
+        ${blFiltered > 0 ? `<span class="rg-chip is-bl">${esc(L(`已自动过滤 ${blFiltered} 条黑名单`, `${blFiltered} blocked filtered`))}</span>` : ''}
+      </div>
+      ${items.length && !isBusy && !isSending ? `<div class="rg-sub-acts">
+        <button type="button" class="link-btn" data-act="rg-select-normal">${L('仅选正常评论', 'Select clean only')}</button>
+        <button type="button" class="link-btn" data-act="rg-skip-all">${L('全跳过', 'Skip all')}</button>
+      </div>` : ''}
+    </div>`;
+
+    let bodyHtml = '';
+    if (isBusy) {
+      const busyCopy = phase === 'drafting'
+        ? L(`AI 大脑（${providerLabelText}）正在批量起草回复并识别 AI 机器人…`, `AI Brain (${providerLabelText}) is drafting replies & checking bots…`)
+        : L(`正在扫描 ${winText} 未回复评论并过滤黑名单…`, `Scanning ${winText} unreplied comments & filtering blocklist…`);
+      bodyHtml = `<div class="cp-loading rg-magic-stage" data-rg-wave="1">
+        <div class="ld-edge-blur" aria-hidden="true"><div class="ld-edge"></div></div>
+        <div class="ld-edge ld-edge-crisp" aria-hidden="true"></div>
+        <div class="rg-magic-mascot cp-mascot casting" aria-hidden="true">${MASCOT_CLOUD_SVG}</div>
+        <div class="ld-copy"><span class="cp-spin" aria-hidden="true"></span><span>${esc(busyCopy)}</span></div>
+      </div>`;
+    } else if (rgUi.error && !items.length) {
+      bodyHtml = `<div class="rg-empty">
+        <p class="rg-err-txt">${esc(rgUi.error)}</p>
+        <div class="rg-empty-acts">
+          <button type="button" class="exp-cta" data-act="rg-rescan">${L('重新扫描', 'Retry')}</button>
+          <button type="button" class="chip-xs" data-act="rg-open-settings">${L('配置 AI 大脑', 'AI Settings')}</button>
+        </div>
+      </div>`;
+    } else if (isSummon) {
+      bodyHtml = `<div class="rg-summon">
+        <div class="rg-summon-art" aria-hidden="true">${MASCOT_CLOUD_SVG}</div>
+        <div class="rg-summon-title">${L('你可以召唤精灵帮你自动巡查评论区，并编写回复文案', 'Summon the Spirit to patrol your comments and draft replies')}</div>
+        <div class="rg-summon-desc">${esc(L(`自动筛查${winText}未回复评论 · 单批最多 ${batchLimit} 条 · 自动跳过 AI 机器人与黑名单`, `Checks unreplied comments from the last ${winText} · up to ${batchLimit} cards · filters AI bots & blocklist`))}</div>
+        <button type="button" class="rg-summon-btn" data-act="rg-rescan">${ICONS.sparkle}<span>${L('立即召唤精灵', 'Summon Spirit Now')}</span></button>
+        <div class="rg-summon-meta">
+          <span>${esc(L(`当前大脑：${providerLabelText}${rgVoiceName ? ` · 分身：${rgVoiceName}` : ''}`, `AI Brain: ${providerLabelText}${rgVoiceName ? ` · Voice: ${rgVoiceName}` : ''}`))}</span>
+          <span>·</span>
+          <button type="button" class="link-btn" data-act="rg-settings-open">${L('调整巡检设置', 'Patrol settings')}</button>
+        </div>
+      </div>`;
+    } else if (!items.length) {
+      bodyHtml = `<div class="rg-empty">
+        <p>${esc(L(`${winText} 内暂无未回复的新评论${blFiltered > 0 ? `（已自动屏蔽 ${blFiltered} 条黑名单留言）` : ''}。`, `No unreplied comments in ${winText}${blFiltered > 0 ? ` (${blFiltered} blocked skipped)` : ''}.`))}</p>
+        <button type="button" class="exp-cta" data-act="rg-rescan">${L('重新扫描', 'Scan again')}</button>
+      </div>`;
+    } else {
+      bodyHtml = `<div class="rg-cards">${items.map((it) => {
+        const dec = it.decision === 'reply' || it.decision === 'blacklist' ? it.decision : 'skip';
+        const risk = it.risk === 'bot' || it.risk === 'spam' || it.risk === 'review' ? it.risk : 'none';
+        const riskLabel = risk === 'bot'
+          ? L('🤖 疑似 AI 机器人', '🤖 Suspected AI Bot')
+          : (risk === 'spam'
+            ? L('⚠️ 广告/引流', '⚠️ Promo / Spam')
+            : (risk === 'review' ? L('❓ 需人工核实', '❓ Needs Review') : ''));
+        const riskTag = riskLabel
+          ? `<span class="rg-risk-chip is-${esc(risk)}" title="${esc(it.riskNote || '')}">${esc(riskLabel)}${it.riskNote ? ` · ${esc(it.riskNote)}` : ''}</span>`
+          : '';
+        const avaHtml = it.authorAvatar && /^https?:\/\//i.test(it.authorAvatar)
+          ? `<img class="rg-ava" src="${esc(it.authorAvatar)}" alt="">`
+          : `<span class="rg-ava fb">${esc((it.authorName || it.authorHandle || '?').slice(0, 1).toUpperCase())}</span>`;
+        const commentDisplay = it.translatedText || it.text || '';
+        const parentLine = it.parentText
+          ? `<div class="rg-parent"><span class="rg-parent-dot" aria-hidden="true"></span><span class="rg-parent-txt"><b>${L('原帖', 'Post')}</b> ${esc(it.parentText)}</span></div>`
+          : '';
+        const riskRow = riskTag ? `<div class="rg-risk-row">${riskTag}</div>` : '';
+        const timeStr = it.createdAt ? fmtAgo(it.createdAt, m.now) : '';
+        const sendBadge = it.sendStatus === 'sent'
+          ? `<span class="rg-send-tag is-sent">${L('✓ 已回复', '✓ Sent')}</span>`
+          : (it.sendStatus === 'sending'
+            ? `<span class="rg-send-tag is-sending">${L('正在发送…', 'Sending…')}</span>`
+            : (it.sendStatus === 'error'
+              ? `<span class="rg-send-tag is-err">${esc(it.sendError || L('发送失败', 'Failed'))} · <a href="https://x.com/intent/post?in_reply_to=${encodeURIComponent(it.id)}&text=${encodeURIComponent(it.replyText || '')}" target="_blank" rel="noopener">${L('去 X 手动回 ↗', 'Reply on X ↗')}</a></span>`
+              : ''));
+        const blReasons = [['bot', L('AI 机器人', 'AI bot')], ['spam', L('广告引流', 'Spam')], ['skip', L('不再回复', 'No reply')]];
+        const blReasonBar = dec === 'blacklist' && it.sendStatus !== 'sent'
+          ? `<div class="rg-bl-reasons" role="group" aria-label="${L('拉黑原因', 'Block reason')}">
+              ${blReasons.map(([rk, rl]) => `<button type="button" class="rg-reason-pill${it.blacklistReason === rk ? ' on' : ''}" data-act="rg-bl-reason" data-id="${esc(it.id)}" data-v="${rk}">${rl}</button>`).join('')}
+            </div>`
+          : '';
+        const cardDisabled = isSending || it.sendStatus === 'sent';
+        const showDraft = dec === 'reply' || it.sendStatus === 'sent';
+        const draftAreaHtml = showDraft
+          ? (it.regenBusy
+            ? `<div class="rg-draft-wrap">
+              <div class="cp-loading rg-draft-casting" data-rg-wave="1">
+                <div class="ld-edge-blur" aria-hidden="true"><div class="ld-edge"></div></div>
+                <div class="ld-edge ld-edge-crisp" aria-hidden="true"></div>
+                <div class="rg-draft-cast-inner">
+                  <span class="rg-mini-cast-mascot cp-mascot casting" aria-hidden="true">${MASCOT_CLOUD_SVG}</span>
+                  <span class="ld-copy rg-mini-ld-copy"><span class="cp-spin" aria-hidden="true"></span><span>${L('小精灵重写中…', 'Spirit rewriting…')}</span></span>
+                </div>
+              </div>
+            </div>`
+            : `<div class="rg-draft-wrap">
+              <textarea class="rg-draft-inp" rows="3" data-rg-draft="${esc(it.id)}"${cardDisabled ? ' disabled' : ''} placeholder="${L('可编辑要回复的文案…', 'Edit reply text…')}">${esc(it.replyText || '')}</textarea>
+              <button type="button" class="rg-regen-btn" data-act="rg-regen-one" data-v="${esc(it.id)}"${cardDisabled ? ' disabled' : ''}>${L('重写', 'Rewrite')}</button>
+            </div>`)
+          : '';
+        return `<div class="rg-card dec-${esc(dec)}${it.sendStatus ? ` status-${esc(it.sendStatus)}` : ''}" data-rg-card="${esc(it.id)}">
+          <div class="rg-card-main">
+            <div class="rg-card-top">
+              <div class="rg-author">
+                ${avaHtml}
+                <div class="rg-author-meta">
+                  <b>${esc(it.authorName || it.authorHandle)}</b>
+                  <span>@${esc(it.authorHandle)}${timeStr ? ` · ${esc(timeStr)}` : ''}</span>
+                </div>
+              </div>
+              <div class="rg-top-right">
+                ${it.url ? `<a class="rg-ext" href="${esc(it.url)}" target="_blank" rel="noopener" title="${L('查看原评论', 'Open comment on X')}">↗</a>` : ''}
+              </div>
+            </div>
+            ${riskRow}
+            ${parentLine}
+            <div class="rg-comment">${esc(commentDisplay)}</div>
+          </div>
+          ${draftAreaHtml}
+          <div class="rg-card-foot">
+            <div class="rg-dec-bar" role="group" aria-label="${L('审查结论', 'Decision')}">
+              <button type="button" class="rg-dec-btn${dec === 'reply' ? ' on is-reply' : ''}" data-act="rg-decide" data-id="${esc(it.id)}" data-v="reply"${cardDisabled ? ' disabled' : ''}>✓ ${L('回复', 'Reply')}</button>
+              <button type="button" class="rg-dec-btn${dec === 'skip' ? ' on is-skip' : ''}" data-act="rg-decide" data-id="${esc(it.id)}" data-v="skip"${cardDisabled ? ' disabled' : ''}>${L('跳过', 'Skip')}</button>
+              <button type="button" class="rg-dec-btn${dec === 'blacklist' ? ' on is-bl' : ''}" data-act="rg-decide" data-id="${esc(it.id)}" data-v="blacklist"${cardDisabled ? ' disabled' : ''}>🚫 ${L('不再回复', 'Block')}</button>
+            </div>
+            ${sendBadge}
+            ${blReasonBar}
+          </div>
+        </div>`;
+      }).join('')}</div>`;
+    }
+
+    const summaryStats = items.length
+      ? L(`回复 ${replyCount} · 跳过 ${skipCount} · 拉黑 ${blCount}`, `Reply ${replyCount} · Skip ${skipCount} · Block ${blCount}`)
+      : L('可随时在设置关闭自动巡检或调整范围', 'Configure patrol or blocklist in Settings');
+    const muteMenuHtml = `<div class="cp-mute-wrap">
+      <button type="button" class="cp-mute cp-mute-bell${muteOpen ? ' open' : ''}" data-act="rg-mute-toggle" aria-haspopup="menu" aria-expanded="${muteOpen ? 'true' : 'false'}">${ICONS.bellOff}<span>${L('免打扰', 'Snooze')}</span><span class="cp-mute-chev" aria-hidden="true">▾</span></button>
+      ${muteOpen ? `<div class="cp-mute-menu" role="menu">
+        <button type="button" class="cp-mm-item" role="menuitem" data-act="rg-snooze" data-v="today"><b>${L('今日暂不巡检', 'Not needed today')}</b><span>${L('今天不再自动弹出，明天恢复', 'Pause patrol until tomorrow')}</span></button>
+        <button type="button" class="cp-mm-item" role="menuitem" data-act="rg-snooze" data-v="2h"><b>${L('2 小时后再查', 'Pause for 2 hours')}</b><span>${L('先专注其他事，2 小时后再提醒', 'Take a 2-hour break')}</span></button>
+        <button type="button" class="cp-mm-item" role="menuitem" data-act="rg-peek-freq" data-v="${isLow ? 'normal' : 'low'}"><b>${isLow ? L('恢复正常频率', 'Restore normal frequency') : L('减少巡检频率', 'Show less often')}</b><span>${isLow ? L('当前已调低 · 恢复后及时提醒', 'Currently low · resume normal alerts') : L('每天最多 1 批巡检提醒', 'Max 1 patrol alert per day')}</span></button>
+        <div class="cp-mm-sep" aria-hidden="true"></div>
+        <button type="button" class="cp-mm-item is-off" role="menuitem" data-act="rg-peek-off"><b>${L('关闭自动巡检', 'Turn off auto-scan')}</b><span>${L('仍可点顶栏图标随时手动巡检', 'Still available in header anytime')}</span></button>
+      </div>` : ''}
+    </div>`;
+
+    let primaryBtn = '';
+    if (isSending) {
+      primaryBtn = `<button type="button" class="rg-send-btn is-stop" data-act="rg-send-stop"${stopRequested ? ' disabled' : ''}>${stopRequested ? L('正在停止…', 'Stopping…') : L(`停止发送 (${sentCount}/${replyCount})`, `Stop (${sentCount}/${replyCount})`)}</button>`;
+    } else if (rgUi.finished) {
+      primaryBtn = `<button type="button" class="rg-send-btn" data-act="rg-close">${L('完成并关闭', 'Done')}</button>`;
+    } else if (items.length) {
+      const label = pendingReplyCount > 0
+        ? L(`一键批量回复 (${pendingReplyCount})`, `Batch Reply (${pendingReplyCount})`)
+        : L('保存跳过与黑名单', 'Apply Skips & Blocks');
+      primaryBtn = `<button type="button" class="rg-send-btn" data-act="rg-send-batch"${isBusy ? ' disabled' : ''}>${ICONS.xLogo}<span>${label}</span></button>`;
+    }
+
+    const noticeStrip = rgUi.notice
+      ? `<div class="rg-notice${rgUi.noticeKind === 'err' ? ' err' : ''}">${esc(rgUi.notice)}</div>`
+      : '';
+
+    return `<div class="exp-backdrop rg-backdrop" data-act="rg-close">
+      <div class="rg-modal${isCompact ? ' is-compact' : ''}" role="dialog" aria-modal="true" aria-label="${L('评论区待回复审查', 'Batch Reply Review')}" data-stop="1">
+        <div class="rg-head">
+          <div class="rg-title-row">
+            <div class="rg-title-main">
+              <span class="rg-head-mascot" aria-hidden="true">${MASCOT_MINI_SVG}</span>
+              <div>
+                <div class="rg-title">${L('评论区待回复审查', 'Batch Reply Review')}</div>
+                <div class="rg-sub">${L('AI 已批量草拟并标注风险，确认后将逐条自然间隔回复', 'Review drafts & block AI bots — confirmed replies send sequentially')}</div>
+              </div>
+            </div>
+            <div class="exp-actions">
+              ${isSummon ? '' : `<button type="button" class="chip-xs" data-act="rg-rescan"${isBusy || isSending ? ' disabled' : ''}>${L('重新巡检', 'Rescan')}</button>`}
+              <button type="button" class="exp-close" data-act="rg-close" title="${L('关闭', 'Close')}" aria-label="${L('关闭', 'Close')}">✕</button>
+            </div>
+          </div>
+          ${subBar}
+        </div>
+        <div class="rg-list">${bodyHtml}</div>
+        ${noticeStrip}
+        ${isSummon ? '' : `<div class="rg-foot">
+          <div class="rg-foot-left">
+            ${muteMenuHtml}
+            <span class="rg-foot-stat">${esc(summaryStats)}</span>
+          </div>
+          ${primaryBtn}
+        </div>`}
+      </div>
+    </div>`;
+  }
+
+  function resetOverlayShell(container) {
+    if (!container) return;
+    container.__xpOverlayHtml = '';
+    container.innerHTML = '';
+  }
+
+  function isOverlayBackdrop(el) {
+    if (!el || !el.classList) return false;
+    return el.classList.contains('exp-backdrop') ||
+      el.classList.contains('ob-backdrop') ||
+      el.classList.contains('rg-backdrop') ||
+      el.hasAttribute('data-modal-backdrop');
+  }
+
+  function syncOverlayAttrs(target, source, preserveClasses) {
+    if (!target || !source || !target.attributes || !source.attributes) return;
+    const kept = [];
+    if (Array.isArray(preserveClasses)) {
+      for (const cls of preserveClasses) {
+        if (cls && target.classList && target.classList.contains(cls)) kept.push(cls);
+      }
+    }
+    const nextNames = new Set();
+    for (let i = 0; i < source.attributes.length; i++) {
+      const attr = source.attributes[i];
+      if (!attr || attr.name === 'style') continue;
+      nextNames.add(attr.name);
+      if (target.getAttribute(attr.name) !== attr.value) {
+        target.setAttribute(attr.name, attr.value);
+      }
+    }
+    for (let i = target.attributes.length - 1; i >= 0; i--) {
+      const attr = target.attributes[i];
+      if (!attr || attr.name === 'style' || nextNames.has(attr.name)) continue;
+      target.removeAttribute(attr.name);
+    }
+    if (kept.length && target.classList) {
+      for (const cls of kept) target.classList.add(cls);
+    }
+  }
+
+  /**
+   * 通用浮层/弹窗复用补丁器：
+   * 仅首次挂载保留 backdrop + [role="dialog"] 外壳节点，后续状态或选项切换时只同步属性与内部 HTML，
+   * 避免重建外壳节点触发入场淡入/弹窗缩放动画导致的整窗闪烁，并自动保留滚动位置与输入框焦点。
+   */
+  function patchOverlayShell(container, html, opts) {
+    if (!container) return 'noop';
+    const nextHtml = String(html || '');
+    if (!nextHtml) {
+      resetOverlayShell(container);
+      return 'cleared';
+    }
+    if (container.__xpOverlayHtml === nextHtml && container.firstElementChild) {
+      return 'unchanged';
+    }
+    const o = opts || {};
+    const doc = container.ownerDocument || (typeof document !== 'undefined' ? document : null);
+    const existingRoot = container.firstElementChild;
+    let nextRoot = null;
+    if (doc && typeof doc.createElement === 'function') {
+      const tpl = doc.createElement('template');
+      tpl.innerHTML = nextHtml;
+      nextRoot = tpl.content ? tpl.content.firstElementChild : tpl.firstElementChild;
+    }
+
+    const canPatchBackdrop = Boolean(
+      existingRoot && nextRoot &&
+      isOverlayBackdrop(existingRoot) && isOverlayBackdrop(nextRoot) &&
+      existingRoot.querySelector('[role="dialog"]') && nextRoot.querySelector('[role="dialog"]')
+    );
+    const canPatchFloating = Boolean(
+      !canPatchBackdrop && existingRoot && nextRoot &&
+      existingRoot.getAttribute('role') === 'dialog' && nextRoot.getAttribute('role') === 'dialog' &&
+      existingRoot.classList.contains('rg-peek') === nextRoot.classList.contains('rg-peek') &&
+      !existingRoot.classList.contains('exp-backdrop')
+    );
+
+    if (canPatchBackdrop || canPatchFloating) {
+      const targetDialog = canPatchBackdrop ? existingRoot.querySelector('[role="dialog"]') : existingRoot;
+      const nextDialog = canPatchBackdrop ? nextRoot.querySelector('[role="dialog"]') : nextRoot;
+      const scrollMap = [];
+      if (o.preserveScroll !== false && Array.isArray(o.scrollSelectors)) {
+        for (const sel of o.scrollSelectors) {
+          const el = existingRoot.querySelector(sel);
+          if (el && el.scrollTop) scrollMap.push([sel, el.scrollTop]);
+        }
+      }
+      let savedInp = null;
+      if (o.preserveInputSelector) {
+        const focusScope = o.rootShadow || doc;
+        const activeEl = focusScope && focusScope.activeElement;
+        const curInp = existingRoot.querySelector(o.preserveInputSelector);
+        if (curInp && activeEl === curInp) {
+          savedInp = {
+            val: curInp.value,
+            start: typeof curInp.selectionStart === 'number' ? curInp.selectionStart : null,
+            end: typeof curInp.selectionEnd === 'number' ? curInp.selectionEnd : null,
+          };
+        }
+      }
+      if (canPatchBackdrop) {
+        syncOverlayAttrs(existingRoot, nextRoot);
+        syncOverlayAttrs(targetDialog, nextDialog, o.preserveClasses);
+      } else {
+        syncOverlayAttrs(targetDialog, nextDialog, Array.isArray(o.preserveClasses) ? o.preserveClasses : ['positioned']);
+      }
+      if (targetDialog.innerHTML !== nextDialog.innerHTML) {
+        targetDialog.innerHTML = nextDialog.innerHTML;
+      }
+      for (const [sel, top] of scrollMap) {
+        const el = existingRoot.querySelector(sel);
+        if (el) el.scrollTop = top;
+      }
+      if (savedInp) {
+        const nextInp = existingRoot.querySelector(o.preserveInputSelector);
+        if (nextInp) {
+          nextInp.value = savedInp.val;
+          if (typeof nextInp.focus === 'function') nextInp.focus();
+          if (savedInp.start != null && savedInp.end != null && typeof nextInp.setSelectionRange === 'function') {
+            try { nextInp.setSelectionRange(savedInp.start, savedInp.end); } catch (e) { /* 忽略不支持选区的输入类型 */ }
+          }
+        }
+      }
+      container.__xpOverlayHtml = nextHtml;
+      return 'patched';
+    }
+
+    container.innerHTML = nextHtml;
+    container.__xpOverlayHtml = nextHtml;
+    return 'mounted';
+  }
+
+  const api = { MASCOT_MINI_SVG, SCHOLAR_MASCOT_SVG, VELOCITY_MASCOT_SVGS, PRO_MASCOT_SVG, PRO_MASCOT_MINI_SVG, PRO_PERK_SPIRITS, AI_ENGINE_SPIRITS, PRO_PAY_LOGOS, FLAG_SVGS, renderGrokQuotaBoxInner, renderVelocityBadgeInner, renderVelocityPopover, buildModel, render, renderVoicePicker, renderCopilotBubble, renderCopilotParts, renderReplyGuardPeek, renderReplyGuardModal, renderReplyGuardSettingsModal, renderPackImportPreview, renderExposureModal, renderExposureModalInner, patchOverlayShell, resetOverlayShell, clampFloatingPos, fmtCount, fmtMoney, fmtDay, fmtAgo, esc, LINKS, STORE_ID, reviewUrl, resolveLang, setLang, resolveTimezone, setTimezone, getTimezone, L, brandName };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.XP = Object.assign(root.XP || {}, { view: api });
 })(typeof globalThis !== 'undefined' ? globalThis : this);

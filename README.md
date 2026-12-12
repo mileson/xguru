@@ -98,21 +98,23 @@ npm run pack    # 打出可上传或分发的 zip 包到 dist/
 
 | 目录与文件 | 职责 |
 | --- | --- |
-| `manifest.json` | MV3 清单：仅申请 `storage`，`host_permissions` 仅限 `x.com` / `twitter.com` |
-| `src/page/net-tap.js` | MAIN world 只读拦截页面自身分析请求与路由切换，支持跨天同源重放 |
+| `manifest.json` | MV3 清单：仅申请 `storage`，`host_permissions` 默认聚焦 `x.com` / `twitter.com` / `xguru.org`，自定义 API 域名按需触发 `optional_host_permissions` |
+| `src/page/net-tap.js` | MAIN world 只读拦截页面自身分析请求、时间线爆款数据与路由切换，支持跨天同源重放 |
 | `src/core/parse.js` | 解析分析与收益页数据、Relay / classic 双协议适配与面板白名单路由判断 |
-| `src/core/estimate.js` | 周二截止窗口校准、单价区间估算、滚动 90 天预测与爆款规律提炼 |
+| `src/core/estimate.js` / `tz.js` | 周二截止窗口校准、单价区间估算、滚动 90 天预测与多时区统计切分 |
+| `src/core/radar.js` / `benchmarks.js` | 24h 热点爆款流速徽章、对标账号库、风格样本采样与官方精选包导入 |
+| `src/core/copilot.js` / `ai-brain.js` / `reply-guard.js` | 写作分身写稿提示词、三端 AI 引擎路由（X Grok / 可选 Pro / 自带 Key）与评论区智能回复 |
 | `src/core/store.js` | `chrome.storage.local` 按账号隔离存储与串行合并 |
-| `src/content/view.js` / `styles.js` | Shadow DOM 看板渲染、深浅色与中英文自适应 |
+| `src/content/view.js` / `styles.js` | Shadow DOM 看板渲染、小精灵状态条、深浅色与中英文自适应 |
 | `src/content/share.js` / `qr.js` | 海报 Canvas 绘制、二维码生成与发帖框一键填入 |
-| `tests/core.test.js` | 解析、估算、存储、渲染与分享模块单元测试 |
+| `tests/*.test.js` | 解析、估算、流速、时区、回复、写作分身、Pro 状态与分享模块单元测试 |
 
 如果这个小工具对你有帮助，欢迎 **Star ⭐** 支持一下，也欢迎提 Issue 或 PR 一起打磨。
 
 ## 隐私与安全边界
 
-- **最小权限**：仅声明 `storage` 权限，不申请 `tabs`、`cookies` 或 `<all_urls>`。
-- **零外部服务器**：所有统计快照、发放记录与偏好设置只存于你的浏览器本机 `chrome.storage.local`，不上传任何数据，也不内置第三方统计埋点。
+- **本地免费为主**：扩展仅声明 `storage` 权限，不申请 `tabs`、`cookies` 或 `<all_urls>`。所有免费核心能力（收益校准、达标追踪、流速雷达、对标库、X Grok 与自带 API Key 创作）全部在你的浏览器本机 `chrome.storage.local` 运行。
+- **可选云端与外网连接**：`https://xguru.org/*` 仅在你主动打开精选博主分身包预览，或主动粘贴激活可选的 XGuru Pro 凭证时用于云同步、精选包与托管 AI；当你配置自己的第三方 OpenAI 兼容接口时，才会按需向 Chrome 申请对应站点的 `optional_host_permissions`。
 - **非官方工具**：收益预估基于你本人的历史实发记录推算，实际结算以 X 官方为准。
 
 ## 开源协议与品牌说明

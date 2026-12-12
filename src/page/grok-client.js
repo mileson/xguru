@@ -10,10 +10,15 @@
 
   const ENDPOINT = 'https://grok.x.com/2/grok/add_response.json';
   const ENDPOINT_PATH = '/2/grok/add_response.json';
+  const CREDITS_CONFIG_URL = 'https://grok.com/grok_api_v2.GrokBuildBilling/GetGrokCreditsConfig';
+  const DEFAULT_JWT_QUERY_ID = 'DIW0leeI6-dvMzdOMJki4w';
   const DEFAULT_BEARER = 'Bearer AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs%3D1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA';
   const GROK_REQ = 'xguru:grok-req';
   const GROK_PROGRESS = 'xguru:grok-progress';
   const GROK_DONE = 'xguru:grok-done';
+  const GROK_QUOTA_REQ = 'xguru:grok-quota-req';
+  const GROK_QUOTA_DONE = 'xguru:grok-quota-done';
+  let cachedJwt = null;
 
   function readCookie(name) {
     const escaped = String(name).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -208,8 +213,97 @@
     return text;
   }
 
+  function bytesToBase64(bytes) {
+    let bin = '';
+    for (let i = 0; i < bytes.length; i += 8192) {
+      bin += String.fromCharCode(...bytes.subarray(i, i + 8192));
+    }
+    return btoa(bin);
+  }
+
+  function decodeJwtPayload(token) {
+    try {
+      const part = String(token || '').split('.')[1];
+      if (!part) return null;
+      const b64 = part.replace(/-/g, '+').replace(/_/g, '/');
+      return JSON.parse(atob(b64));
+    } catch (e) {
+      return null;
+    }
+  }
+
+  async function fetchGrokJwt() {
+    const now = Date.now();
+    if (cachedJwt && cachedJwt.token && cachedJwt.expMs - now > 60000) {
+      return cachedJwt;
+    }
+    const ct0 = readCookie('ct0');
+    if (!ct0) throw new Error('未检测到 X 登录会话');
+    const foundOp = typeof window.__xguruFindGqlOp === 'function' ? window.__xguruFindGqlOp('grokAccountJwtQuery') : null;
+    const queryId = window.__xguruGrokJwtQueryId || (foundOp && foundOp.queryId) || DEFAULT_JWT_QUERY_ID;
+    const auth = (typeof window.__xguruGetAuth === 'function' && window.__xguruGetAuth()) || DEFAULT_BEARER;
+    const rawFetch = window.__xguruOrigFetch || window.fetch;
+    const url = `${location.origin}/i/api/graphql/${encodeURIComponent(queryId)}/grokAccountJwtQuery?variables=%7B%7D`;
+    const resp = await rawFetch.call(window, url, {
+      method: 'GET',
+      credentials: 'include',
+      headers: {
+        authorization: auth,
+        'x-csrf-token': ct0,
+        'x-twitter-active-user': 'yes',
+        'x-twitter-auth-type': 'OAuth2Session',
+      },
+    });
+    if (!resp.ok) throw new Error(`jwt_http_${resp.status}`);
+    const json = await resp.json();
+    const token = json && json.data && json.data.grok_account_jwt && json.data.grok_account_jwt.token;
+    if (!token) throw new Error('jwt_missing');
+    const payload = decodeJwtPayload(token);
+    const expMs = payload && Number(payload.exp) > 0 ? Number(payload.exp) * 1000 : now + 45 * 60000;
+    const tier = payload && typeof payload.x_subscription === 'string' ? payload.x_subscription : '';
+    cachedJwt = { token, expMs, tier };
+    return cachedJwt;
+  }
+
+  async function fetchGrokQuota() {
+    let jwt = await fetchGrokJwt();
+    const rawFetch = window.__xguruOrigFetch || window.fetch;
+    const body = new Uint8Array([0x00, 0x00, 0x00, 0x00, 0x02, 0x08, 0x01]);
+    const sendReq = (tok) => rawFetch.call(window, CREDITS_CONFIG_URL, {
+      method: 'POST',
+      headers: {
+        authorization: 'Bearer ' + tok,
+        'content-type': 'application/grpc-web+proto',
+        'x-grpc-web': '1',
+        'x-user-agent': 'connect-es/2.2.0',
+        'x-xai-token-auth': 'x-user',
+      },
+      body,
+    });
+    let resp = await sendReq(jwt.token);
+    if (resp.status === 401) {
+      cachedJwt = null;
+      jwt = await fetchGrokJwt();
+      resp = await sendReq(jwt.token);
+    }
+    if (!resp.ok) throw new Error(`quota_http_${resp.status}`);
+    const buf = new Uint8Array(await resp.arrayBuffer());
+    return { dataB64: bytesToBase64(buf), tier: jwt.tier || '' };
+  }
+
   window.addEventListener('message', async (ev) => {
-    if (ev.source !== window || !ev.data || ev.data.source !== GROK_REQ) return;
+    if (ev.source !== window || !ev.data) return;
+    if (ev.data.source === GROK_QUOTA_REQ) {
+      const { id } = ev.data;
+      try {
+        const res = await fetchGrokQuota();
+        window.postMessage({ source: GROK_QUOTA_DONE, id, ok: true, dataB64: res.dataB64, tier: res.tier }, location.origin);
+      } catch (e) {
+        window.postMessage({ source: GROK_QUOTA_DONE, id, ok: false, error: (e && e.message) || 'quota_failed' }, location.origin);
+      }
+      return;
+    }
+    if (ev.data.source !== GROK_REQ) return;
     const { id, prompt, temporaryChat } = ev.data;
     try {
       const text = await runGrok(id, prompt, temporaryChat);

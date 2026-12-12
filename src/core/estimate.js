@@ -5,7 +5,9 @@
 (function (root) {
   'use strict';
 
+  const TZ = () => (root.XP && root.XP.tz) || (typeof require === 'function' ? require('./tz.js') : null);
   const DAY = 86400000;
+  const HOUR = 3600000;
   const CYCLE = 14;
   /*
    * 计曝光截止：发放日（周五）前的周二，即发放日前 3 天（含当天）。
@@ -280,14 +282,15 @@
     return { top, pool };
   }
 
-  function hourBucket(ms) {
-    const h = new Date(ms).getHours();
+  function hourBucket(ms, tz) {
+    const T = TZ();
+    const h = tz && T && typeof T.hourInTz === 'function' ? T.hourInTz(ms, tz) : new Date(ms).getHours();
     const start = Math.floor(h / 3) * 3;
     return `${String(start).padStart(2, '0')}:00–${String(start + 3).padStart(2, '0')}:00`;
   }
 
   /** 爆款公式解读：只陈述事实，最多 3 条 */
-  function insights(top, pool, allPosts, rangeDays, now, lang) {
+  function insights(top, pool, allPosts, rangeDays, now, lang, tz) {
     const en = lang === 'en';
     const out = [];
     if (top.length < 3) return out;
@@ -309,7 +312,7 @@
     } else if (withMedia <= Math.floor(n * 0.4)) out.push(en ? `${all(n - withMedia)} are text-only` : `${all(n - withMedia)}是纯文字`);
 
     const buckets = {};
-    for (const p of top) buckets[hourBucket(p.createdAt)] = (buckets[hourBucket(p.createdAt)] || 0) + 1;
+    for (const p of top) buckets[hourBucket(p.createdAt, tz)] = (buckets[hourBucket(p.createdAt, tz)] || 0) + 1;
     const [bk, bc] = Object.entries(buckets).sort((a, b) => b[1] - a[1])[0];
     if (bc >= Math.ceil(n / 2)) out.push(en ? `${bc} posted at ${bk}` : `${bc} 篇发在 ${bk}`);
 
@@ -349,6 +352,244 @@
     return new Date(ms).toISOString().slice(0, 10);
   }
 
+  function resolveZone(tz) {
+    const T = TZ();
+    if (tz && T && typeof T.isValidTimezone === 'function' && T.isValidTimezone(tz)) return tz.trim();
+    return 'UTC';
+  }
+
+  function tzDayKey(ms, zone) {
+    const T = TZ();
+    if (zone && zone !== 'UTC' && T && typeof T.dayKey === 'function') return T.dayKey(ms, zone);
+    return isoUtcDay(ms);
+  }
+
+  function tzDayStartMs(ymd, zone) {
+    const T = TZ();
+    if (zone && zone !== 'UTC' && T && typeof T.dayStartMs === 'function') return T.dayStartMs(ymd, zone);
+    return Date.parse(ymd + 'T00:00:00Z');
+  }
+
+  function tzUtcOffsetMinutes(ms, zone) {
+    const T = TZ();
+    if (zone && zone !== 'UTC' && T && typeof T.utcOffsetMinutes === 'function') return T.utcOffsetMinutes(ms, zone);
+    return 0;
+  }
+
+  /**
+   * 汇总指定统计时区下的「今日实时曝光」与逐小时 / 本地追踪曲线：
+   * 1. 若有细粒度逐小时回填（hourly_backfill / backfillHourly），直接按目标时区当日 [00:00, 24:00) 求和与补零；
+   * 2. 若官方只给 00:00Z 整日汇总（无逐小时点），且目标时区相对 UTC 存在偏移，
+   *    通过跨 UTC 日的 todayTrace 线性插值扣除今日 00:00 之前属于昨天的曝光，再叠加后段 UTC 日新增。
+   */
+  function aggregateTodayLive(acct, daily, now, tz) {
+    const ts = typeof now === 'number' && Number.isFinite(now) ? now : Date.now();
+    const zone = resolveZone(tz);
+    const todayDay = tzDayKey(ts, zone);
+    const prevDay = addDays(todayDay, -1);
+    const dayStartMs = tzDayStartMs(todayDay, zone);
+    const dayEndMs = tzDayStartMs(addDays(todayDay, 1), zone);
+    const prevStartMs = tzDayStartMs(prevDay, zone);
+    const recent = (acct && acct.recent && typeof acct.recent === 'object') ? acct.recent : {};
+    const recentHourly = (acct && acct.recentHourly && typeof acct.recentHourly === 'object') ? acct.recentHourly : {};
+    const backfillHourly = (acct && Array.isArray(acct.backfillHourly)) ? acct.backfillHourly : [];
+    const traceMap = (acct && acct.todayTrace && typeof acct.todayTrace === 'object') ? acct.todayTrace : {};
+    const dailyMap = daily && typeof daily === 'object' ? daily : {};
+
+    const hourlyByTs = new Map();
+    const recentHourlyDays = new Set();
+    for (const d of Object.keys(recentHourly)) {
+      recentHourlyDays.add(d);
+      const arr = Array.isArray(recentHourly[d]) ? recentHourly[d] : [];
+      for (const pt of arr) {
+        if (pt && Number.isFinite(pt.ts)) {
+          hourlyByTs.set(pt.ts, Math.max(0, Number(pt.imp) || 0));
+        }
+      }
+    }
+    for (const pt of backfillHourly) {
+      if (!pt || !Number.isFinite(pt.ts)) continue;
+      const uDay = isoUtcDay(pt.ts);
+      if (recentHourlyDays.has(uDay) && hourlyByTs.has(pt.ts)) continue;
+      if (!recentHourlyDays.has(uDay)) {
+        hourlyByTs.set(pt.ts, Math.max(0, Number(pt.imp) || 0));
+      }
+    }
+
+    const allHourly = [...hourlyByTs.entries()]
+      .sort((a, b) => a[0] - b[0])
+      .map(([hTs, imp]) => ({ ts: hTs, imp }));
+    const hasGranularHourly = allHourly.some((pt) => (pt.ts % DAY) !== 0);
+    const hasRecent = Object.keys(recent).some((d) => recent[d] != null);
+
+    if (!hasRecent && !allHourly.length) {
+      return { today: null, todayHourly: [], todayTrace: [] };
+    }
+
+    const clampMonotonicTrace = (arr) => {
+      const sorted = arr
+        .filter((pt) => pt && Number.isFinite(pt.ts))
+        .map((pt) => ({ ts: pt.ts, total: Math.max(0, Number(pt.total) || 0) }))
+        .sort((a, b) => a.ts - b.ts);
+      for (let i = 1; i < sorted.length; i++) {
+        if (sorted[i].total < sorted[i - 1].total) sorted[i].total = sorted[i - 1].total;
+      }
+      return sorted;
+    };
+
+    if (hasGranularHourly) {
+      const dayPts = allHourly.filter((pt) => pt.ts >= dayStartMs && pt.ts < dayEndMs);
+      const recentForDay = Array.isArray(recentHourly[todayDay]) ? recentHourly[todayDay] : null;
+      let todayHourly = [];
+      let total = 0;
+      if (tzUtcOffsetMinutes(ts, zone) === 0 && recentForDay) {
+        todayHourly = recentForDay.map((pt) => ({ ts: pt.ts, imp: Math.max(0, Number(pt.imp) || 0) }));
+        total = recent[todayDay] != null
+          ? (Number(recent[todayDay]) || 0)
+          : todayHourly.reduce((s, pt) => s + pt.imp, 0);
+      } else if (dayPts.length) {
+        const byHour = new Map(dayPts.map((pt) => [pt.ts, pt.imp]));
+        for (let t = dayPts[0].ts; t <= dayPts[dayPts.length - 1].ts; t += HOUR) {
+          const imp = byHour.get(t) || 0;
+          todayHourly.push({ ts: t, imp });
+          total += imp;
+        }
+      }
+
+      const prevPts = allHourly.filter((pt) => pt.ts >= prevStartMs && pt.ts < dayStartMs);
+      const prevHourlySum = prevPts.reduce((s, pt) => s + pt.imp, 0);
+      let prevTotal = null;
+      if (prevPts.length >= 20) {
+        prevTotal = prevHourlySum;
+      } else if (dailyMap[prevDay] != null) {
+        prevTotal = Number(dailyMap[prevDay].imp) || 0;
+      } else if (prevHourlySum > 0) {
+        prevTotal = prevHourlySum;
+      } else if (recent[prevDay] != null) {
+        prevTotal = Number(recent[prevDay]) || 0;
+      }
+
+      let todayTrace = [];
+      if (tzUtcOffsetMinutes(ts, zone) === 0 && Array.isArray(traceMap[todayDay]) && traceMap[todayDay].length) {
+        todayTrace = clampMonotonicTrace(traceMap[todayDay]);
+      } else if (dayPts.length > 0) {
+        let acc = 0;
+        todayTrace = dayPts.map((pt) => {
+          acc += pt.imp;
+          return { ts: pt.ts, total: acc };
+        });
+      }
+
+      return {
+        today: { date: todayDay, total, prevDate: prevDay, prevTotal, isColdSplitStart: false },
+        todayHourly,
+        todayTrace,
+      };
+    }
+
+    const offsetMin = tzUtcOffsetMinutes(ts, zone);
+    if (offsetMin === 0) {
+      const days = Object.keys(recent).filter((d) => recent[d] != null).sort();
+      const date = days.length ? days[days.length - 1] : todayDay;
+      const total = recent[date] != null ? (Number(recent[date]) || 0) : 0;
+      const pDay = addDays(date, -1);
+      const prevTotal = dailyMap[pDay]
+        ? (Number(dailyMap[pDay].imp) || 0)
+        : (recent[pDay] != null ? (Number(recent[pDay]) || 0) : null);
+      const rawTrace = Array.isArray(traceMap[date]) ? traceMap[date] : [];
+      const todayTrace = clampMonotonicTrace(rawTrace);
+      return {
+        today: { date, total, prevDate: pDay, prevTotal, isColdSplitStart: false },
+        todayHourly: [],
+        todayTrace,
+      };
+    }
+
+    // 非 UTC 时区且 X 只给出单日汇总（无逐小时点）：按跨 UTC 日的本地 trace 拆分今日实时
+    const evalUtcCounter = (uDay) => {
+      const pts = clampMonotonicTrace(Array.isArray(traceMap[uDay]) ? traceMap[uDay] : []);
+      const lastTrace = pts.length ? pts[pts.length - 1].total : 0;
+      const rVal = recent[uDay] != null ? Math.max(0, Number(recent[uDay]) || 0) : 0;
+      const dVal = dailyMap[uDay] != null ? Math.max(0, Number(dailyMap[uDay].imp) || 0) : 0;
+      const latestVal = Math.max(rVal, dVal, lastTrace);
+      return { pts, latestVal, hasData: recent[uDay] != null || dailyMap[uDay] != null || pts.length > 0 };
+    };
+
+    const u0 = isoUtcDay(dayStartMs);
+    const u1 = isoUtcDay(dayEndMs - 1);
+    const u0Start = Date.parse(u0 + 'T00:00:00Z');
+    const u0End = u0Start + DAY;
+    const u1Start = Date.parse(u1 + 'T00:00:00Z');
+
+    const c0 = evalUtcCounter(u0);
+    const beforePts = c0.pts.filter((pt) => pt.ts <= dayStartMs);
+    const seg0Pts = c0.pts.filter((pt) => pt.ts >= dayStartMs && pt.ts <= u0End);
+
+    let base0 = 0;
+    let seg0Gain = 0;
+    let isColdSplitStart = false;
+    if (beforePts.length > 0) {
+      const lastBefore = beforePts[beforePts.length - 1];
+      let nextPt = seg0Pts.length ? seg0Pts[0] : null;
+      if (!nextPt) {
+        const endTs = ts >= u0End ? u0End : Math.max(dayStartMs + 1, ts);
+        nextPt = { ts: endTs, total: Math.max(lastBefore.total, c0.latestVal) };
+      }
+      if (lastBefore.ts === dayStartMs || nextPt.ts <= lastBefore.ts) {
+        base0 = lastBefore.total;
+      } else {
+        const ratio = Math.max(0, Math.min(1, (dayStartMs - lastBefore.ts) / (nextPt.ts - lastBefore.ts)));
+        base0 = lastBefore.total + (nextPt.total - lastBefore.total) * ratio;
+      }
+      seg0Gain = Math.max(0, Math.round(c0.latestVal - base0));
+    } else if (c0.hasData) {
+      if (ts < u0End && u0 === todayDay) {
+        // UTC 以西（如纽约下午）：本地今日从 u0 开始，在首个 UTC 日内无昨日残留
+        base0 = 0;
+        seg0Gain = c0.latestVal;
+      } else {
+        // UTC 以东凌晨（如北京 02:17，ts < u0End 且 u0 !== todayDay）或已跨过 u0End 且无零点前记录：
+        // 无法把 00:00 前的老曝光从 u0 扣除，只能取首个当日观测点之后的增量
+        base0 = seg0Pts.length ? seg0Pts[0].total : c0.latestVal;
+        seg0Gain = Math.max(0, Math.round(c0.latestVal - base0));
+        if (ts < u0End && u0 !== todayDay) isColdSplitStart = true;
+      }
+    }
+
+    const seg0Trace = seg0Pts.map((pt) => ({
+      ts: pt.ts,
+      total: Math.max(0, Math.round(pt.total - base0)),
+    }));
+
+    let seg1Val = 0;
+    const seg1Trace = [];
+    if (u1 !== u0 && ts >= u0End) {
+      const c1 = evalUtcCounter(u1);
+      seg1Val = c1.latestVal;
+      for (const pt of c1.pts) {
+        if (pt.ts >= u1Start && pt.ts < dayEndMs) {
+          seg1Trace.push({ ts: pt.ts, total: seg0Gain + pt.total });
+        }
+      }
+    }
+
+    const total = seg0Gain + seg1Val;
+    const todayTrace = clampMonotonicTrace([...seg0Trace, ...seg1Trace]);
+
+    let prevTotal = null;
+    if (dailyMap[prevDay] != null) {
+      prevTotal = Number(dailyMap[prevDay].imp) || 0;
+    } else if (recent[prevDay] != null) {
+      prevTotal = Number(recent[prevDay]) || 0;
+    }
+
+    return {
+      today: { date: todayDay, total, prevDate: prevDay, prevTotal, isColdSplitStart },
+      todayHourly: [],
+      todayTrace,
+    };
+  }
+
   function countKinds(items) {
     const counts = { all: items.length, post: 0, article: 0, reply: 0 };
     for (const x of items) {
@@ -365,22 +606,24 @@
    * - 今日新发内容基准为 0，老内容按今日 open 基准作差；
    * - baselineMode 区分 full_day / since_prev / since_first / no_snap。
    */
-  function todayPostBreakdown(posts, postSnaps, targetDay, now) {
+  function todayPostBreakdown(posts, postSnaps, targetDay, now, tz) {
     const ts = typeof now === 'number' && Number.isFinite(now) ? now : Date.now();
-    const todayUtc = isoUtcDay(ts);
-    const day = targetDay || todayUtc;
-    const dayStartMs = Date.parse(day + 'T00:00:00Z');
-    const snap = postSnaps && postSnaps[day] ? postSnaps[day] : null;
+    const zone = resolveZone(tz);
+    const todayInTz = tzDayKey(ts, zone);
+    const day = targetDay || todayInTz;
+    const dayStartMs = tzDayStartMs(day, zone);
+    const rawSnap = postSnaps && postSnaps[day] ? postSnaps[day] : null;
+    const snap = rawSnap && (zone === 'UTC' || !rawSnap.tz || rawSnap.tz === zone) ? rawSnap : null;
     const snapOpen = (snap && snap.open) || {};
     const snapLast = (snap && snap.last) || {};
-    const useSnapLast = day < todayUtc && snap && snap.last;
+    const useSnapLast = day < todayInTz && snap && snap.last;
     const items = [];
     for (const p of posts || []) {
       if (!p || !p.id) continue;
       const cur = useSnapLast && Object.prototype.hasOwnProperty.call(snapLast, p.id)
         ? Math.max(0, Number(snapLast[p.id]) || 0)
         : Math.max(0, Number(p.impressions) || 0);
-      const createdDay = Number.isFinite(p.createdAt) ? isoUtcDay(p.createdAt) : '';
+      const createdDay = Number.isFinite(p.createdAt) ? tzDayKey(p.createdAt, zone) : '';
       const isNewToday = !!(createdDay && createdDay >= day);
       let base;
       if (snap) {
@@ -401,7 +644,7 @@
     let baselineMode = 'no_snap';
     let sinceAt = null;
     if (snap) {
-      if (snap.openSource === 'prev' && (dayStartMs - (snap.openFromAt || 0)) <= 2 * 3600000) {
+      if (snap.openSource === 'prev' && snap.openFromAt && snap.openFromAt <= dayStartMs && (dayStartMs - snap.openFromAt) <= 2 * HOUR) {
         baselineMode = 'full_day';
         sinceAt = dayStartMs;
       } else if (snap.openSource === 'prev') {
@@ -429,10 +672,11 @@
    * - published：近 N 天发布的全部短帖/文章/回复按总曝光排序；
    * - delta：基于本地已记录的连续快照，算出期间实际涨曝光的内容（含老帖长尾）。
    */
-  function rangePostBreakdown(posts, postSnaps, days, now) {
+  function rangePostBreakdown(posts, postSnaps, days, now, tz) {
     const ts = typeof now === 'number' && Number.isFinite(now) ? now : Date.now();
+    const zone = resolveZone(tz);
     const nDays = days || 7;
-    const todayDay = isoUtcDay(ts);
+    const todayDay = tzDayKey(ts, zone);
     const sinceMs = ts - nDays * DAY;
 
     const publishedItems = [];
@@ -455,6 +699,7 @@
     };
 
     const targetBaseDay = addDays(todayDay, -(nDays - 1));
+    const targetBaseStartMs = tzDayStartMs(targetBaseDay, zone);
     const keys = Object.keys(postSnaps || {}).filter((k) => k >= targetBaseDay && k <= todayDay).sort();
     let delta;
     if (!keys.length) {
@@ -474,7 +719,9 @@
       const coveredDays = Math.min(nDays, diffDays(baseDay, todayDay) + 1);
       const isFull = baseDay === targetBaseDay &&
         baseSnap.openSource === 'prev' &&
-        (Date.parse(targetBaseDay + 'T00:00:00Z') - (baseSnap.openFromAt || 0)) <= 2 * 3600000;
+        baseSnap.openFromAt &&
+        baseSnap.openFromAt <= targetBaseStartMs &&
+        (targetBaseStartMs - baseSnap.openFromAt) <= 2 * HOUR;
       const firstOpenById = {};
       for (const k of keys) {
         const openMap = (postSnaps[k] && postSnaps[k].open) || {};
@@ -488,7 +735,7 @@
       for (const p of posts || []) {
         if (!p || !p.id) continue;
         const cur = Math.max(0, Number(p.impressions) || 0);
-        const createdDay = Number.isFinite(p.createdAt) ? isoUtcDay(p.createdAt) : '';
+        const createdDay = Number.isFinite(p.createdAt) ? tzDayKey(p.createdAt, zone) : '';
         let base;
         if (createdDay && createdDay >= baseDay) base = 0;
         else if (Object.prototype.hasOwnProperty.call(firstOpenById, p.id)) base = firstOpenById[p.id];
@@ -525,7 +772,7 @@
 
   const api = {
     addDays, diffDays, lastDay, sumRange, rolling90, trend7, etaDays, cycleWindow, currentWindow, calibrate, payoutStats, earnings,
-    topPosts, insights, replyShare, rate, todayPostBreakdown, rangePostBreakdown, CYCLE,
+    topPosts, insights, replyShare, rate, aggregateTodayLive, todayPostBreakdown, rangePostBreakdown, CYCLE,
   };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.XP = Object.assign(root.XP || {}, { estimate: api });

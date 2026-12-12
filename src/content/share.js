@@ -1,6 +1,6 @@
 /*
  * 分享卡片：用 Canvas 画一张数据海报（带回流应用商店的二维码），
- * 在页面中央弹窗预览，支持「发布到 X」（自动打开 X 发帖框、附上图片和文案，由用户自己点发布）与「保存到本地」。
+ * 在页面中央弹窗预览，支持「一键 X 发布」（自动填入图文并提交发布）、「填入到 X」（自动打开 X 发帖框、附上图片和文案，由用户自己点发布）与「保存到本地」。
  */
 (function (root) {
   'use strict';
@@ -16,6 +16,7 @@
   const LINE = '#eff3f4';
 
   const V = () => (root.XP && root.XP.view) || (typeof require === 'function' ? require('./view.js') : null);
+  const TZ = () => (root.XP && root.XP.tz) || (typeof require === 'function' ? require('../core/tz.js') : null);
   const L = (zh, en) => V().L(zh, en);
 
   function extId() {
@@ -67,16 +68,21 @@
       range: m.settings.range,
       dataTo: m.dataTo,
       now: m.now,
+      tz: m.tz || null,
     };
   }
 
-  function fmtHour(ms) {
+  function fmtHour(ms, tz) {
     if (!ms || !Number.isFinite(ms)) return '—';
+    const T = TZ();
+    if (tz && T && typeof T.fmtHour === 'function') return T.fmtHour(ms, tz);
     const d = new Date(ms);
     return `${String(d.getHours()).padStart(2, '0')}:00`;
   }
-  function fmtHM(ms) {
+  function fmtHM(ms, tz) {
     if (!ms || !Number.isFinite(ms)) return '—';
+    const T = TZ();
+    if (tz && T && typeof T.fmtHM === 'function') return T.fmtHM(ms, tz);
     const d = new Date(ms);
     return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
   }
@@ -108,6 +114,7 @@
   function collectExposure(m, state) {
     const V_ = V();
     if (m && m.lang && typeof V_.setLang === 'function') V_.setLang(m.lang);
+    const tz = (m && m.tz) || (V_ && typeof V_.getTimezone === 'function' ? V_.getTimezone() : null);
     const st = state || {};
     const scope = st.scope === 'today' ? 'today' : '7d';
     const kind = st.kind === 'post' || st.kind === 'article' || st.kind === 'reply' ? st.kind : 'all';
@@ -125,6 +132,7 @@
       followers: m.followers != null ? m.followers : null,
       verifiedFollowers,
       now: m.now,
+      tz,
     };
 
     if (scope === 'today') {
@@ -148,7 +156,7 @@
           title: L('今日增长趋势', "Today's growth trend"),
           cap: '',
           zoom: false,
-          points: hours.map((h) => ({ val: h.imp || 0, label: fmtHour(h.ts) })),
+          points: hours.map((h) => ({ val: h.imp || 0, label: fmtHour(h.ts, tz) })),
         };
       } else if (m.todayTrace && m.todayTrace.length >= 2) {
         const rawTrace = m.todayTrace;
@@ -163,7 +171,7 @@
           title: L('今日增长趋势', "Today's growth trend"),
           cap: '',
           zoom: true,
-          points: trace.map((pt) => ({ val: pt.total || 0, label: fmtHM(pt.ts) })),
+          points: trace.map((pt) => ({ val: pt.total || 0, label: fmtHM(pt.ts, tz) })),
         };
       }
 
@@ -1870,11 +1878,59 @@
     return null;
   }
 
+  function normalizeComparableText(value) {
+    return String(value || '')
+      .normalize('NFKC')
+      .replace(/\p{Cf}+/gu, '')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
+  function readEditableValue(el) {
+    if (!el) return '';
+    if ('value' in el && el.tagName && /^(INPUT|TEXTAREA)$/i.test(el.tagName)) return String(el.value || '');
+    return String(el.innerText || el.textContent || '');
+  }
+
+  function editableContains(el, expected) {
+    const actualText = normalizeComparableText(readEditableValue(el));
+    const expectedText = normalizeComparableText(expected);
+    return Boolean(expectedText) && actualText.includes(expectedText);
+  }
+
+  function isVisibleElement(el) {
+    if (!el || !el.isConnected || el.hidden || el.getAttribute('aria-hidden') === 'true') return false;
+    if (typeof el.getClientRects === 'function') {
+      if (el.getClientRects().length > 0) return true;
+      const ua = el.ownerDocument && el.ownerDocument.defaultView && el.ownerDocument.defaultView.navigator && el.ownerDocument.defaultView.navigator.userAgent;
+      return /jsdom/i.test(String(ua || ''));
+    }
+    return true;
+  }
+
+  function composerRoot(editor) {
+    if (editor && editor.closest) {
+      return editor.closest('[role="dialog"]') || editor.closest('main') || document;
+    }
+    return document;
+  }
+
   function composerEditor() {
+    const dialog = document.querySelector('[role="dialog"]');
     const eds = [...document.querySelectorAll('[data-testid="tweetTextarea_0"]')];
-    const byTestId = eds.find((e) => e.closest('[role="dialog"]'));
+    const visibleByTestId = eds.find((e) => e.closest && e.closest('[role="dialog"]') && isVisibleElement(e));
+    if (visibleByTestId) return visibleByTestId;
+    if (dialog) {
+      const visibleTb = [...dialog.querySelectorAll('[role="textbox"][contenteditable="true"]')].find((e) => isVisibleElement(e));
+      if (visibleTb) return visibleTb;
+      const visibleContents = [...dialog.querySelectorAll('div[data-contents="true"]')].find((e) => isVisibleElement(e));
+      if (visibleContents) return visibleContents;
+    }
+    const byTestId = eds.find((e) => e.closest && e.closest('[role="dialog"]'));
     if (byTestId) return byTestId;
-    return document.querySelector('[role="dialog"] [role="textbox"][contenteditable="true"]') || null;
+    return document.querySelector('[role="dialog"] [role="textbox"][contenteditable="true"]')
+      || document.querySelector('[role="dialog"] div[data-contents="true"]')
+      || null;
   }
 
   async function openComposer() {
@@ -1888,16 +1944,22 @@
     return waitFor(composerEditor, 6000);
   }
 
+  function findFileInput(scope) {
+    if (!scope || !scope.querySelector) return null;
+    return scope.querySelector('input[data-testid="fileInput"]')
+      || scope.querySelector('input[type="file"][accept*="image"]')
+      || scope.querySelector('input[type="file"]')
+      || null;
+  }
+
   function attachImage(scope, file) {
-    const input = scope.querySelector('input[data-testid="fileInput"]') ||
-      document.querySelector('input[data-testid="fileInput"]') ||
-      scope.querySelector('input[type="file"][accept*="image"]') ||
-      document.querySelector('input[type="file"][accept*="image"]');
+    const input = findFileInput(scope);
     if (!input) return false;
     const dt = new DataTransfer();
     dt.items.add(file);
     input.files = dt.files;
     input.dispatchEvent(new Event('change', { bubbles: true }));
+    input.dispatchEvent(new Event('input', { bubbles: true }));
     return true;
   }
 
@@ -1908,46 +1970,450 @@
     editor.dispatchEvent(new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true }));
   }
 
+  async function waitForStableEditorText(editor, text, opts) {
+    const o = opts || {};
+    const timeout = o.timeout != null ? o.timeout : 3000;
+    const interval = o.interval != null ? o.interval : 100;
+    const requiredMatches = o.requiredMatches != null ? o.requiredMatches : 3;
+    let consecutive = 0;
+    const end = Date.now() + Math.max(0, timeout);
+    while (true) {
+      if (editableContains(editor, text)) {
+        consecutive += 1;
+        if (consecutive >= requiredMatches) return true;
+      } else {
+        consecutive = 0;
+      }
+      if (Date.now() >= end) return false;
+      await sleep(Math.min(interval, Math.max(0, end - Date.now())));
+    }
+  }
+
+  function replaceEditorText(editor, text) {
+    const doc = (editor && editor.ownerDocument) || document;
+    if (!editor || typeof doc.execCommand !== 'function') return false;
+    editor.focus();
+    const sel = typeof doc.getSelection === 'function' ? doc.getSelection() : null;
+    if (sel && typeof doc.createRange === 'function') {
+      try {
+        const range = doc.createRange();
+        range.selectNodeContents(editor);
+        sel.removeAllRanges();
+        sel.addRange(range);
+      } catch {}
+    }
+    let ok = false;
+    try {
+      ok = doc.execCommand('insertText', false, text) !== false;
+    } catch {
+      ok = false;
+    }
+    if (sel) {
+      try { sel.removeAllRanges(); } catch {}
+    }
+    return ok;
+  }
+
+  async function fillEditorText(editor, text, timings) {
+    const t = timings || {};
+    const interval = t.textInterval != null ? t.textInterval : 100;
+    const pasteTimeout = t.textPasteTimeout != null ? t.textPasteTimeout : 1800;
+    const fallbackTimeout = t.textFallbackTimeout != null ? t.textFallbackTimeout : 3000;
+    const requiredMatches = t.textStableMatches != null ? t.textStableMatches : 3;
+    if (editableContains(editor, text)) {
+      const alreadyStable = await waitForStableEditorText(editor, text, {
+        timeout: Math.min(400, pasteTimeout),
+        interval,
+        requiredMatches,
+      });
+      if (alreadyStable) return true;
+    }
+    insertText(editor, text);
+    if (await waitForStableEditorText(editor, text, { timeout: pasteTimeout, interval, requiredMatches })) {
+      return true;
+    }
+    replaceEditorText(editor, text);
+    return waitForStableEditorText(editor, text, { timeout: fallbackTimeout, interval, requiredMatches });
+  }
+
+  function hasAttachmentPreview(scope) {
+    if (!scope || !scope.querySelector) return false;
+    return Boolean(scope.querySelector('[data-testid="attachments"] img, [data-testid="attachments"] [style*="blob:"], img[src^="blob:"]'));
+  }
+
+  function hasUploadProgress(scope) {
+    if (!scope || !scope.querySelector) return false;
+    return Boolean(scope.querySelector('[data-testid="attachments"] [role="progressbar"]'));
+  }
+
+  function findUploadErrorNotice() {
+    const notices = document.querySelectorAll('[role="alert"], [data-testid="toast"]');
+    return [...notices].find((node) => /upload failed|failed to upload|could not be uploaded|media.*(?:invalid|unsupported)|上传失败|无法上传|不支持.*(?:图片|媒体)/i.test(node.textContent || '')) || null;
+  }
+
+  function findSendButton(editor, scopeOverride, isReply) {
+    const rootScope = scopeOverride || composerRoot(editor);
+    const testIdSelectors = ['[data-testid="tweetButton"]', '[data-testid="tweetButtonInline"]'];
+    for (const sel of testIdSelectors) {
+      const btn = rootScope.querySelector(sel);
+      if (isVisibleElement(btn)) return btn;
+    }
+    const labelRe = isReply ? /^(回复|Reply|发帖|发布|Post)$/i : /^(发帖|发布|Post)$/i;
+    return [...rootScope.querySelectorAll('button, [role="button"]')].find((btn) => {
+      if (btn.hasAttribute && btn.hasAttribute('data-xguru-write-btn')) return false;
+      if (!isVisibleElement(btn)) return false;
+      const label = [btn.getAttribute('aria-label'), btn.textContent].filter(Boolean).join(' ').trim();
+      return labelRe.test(label);
+    }) || null;
+  }
+
+  function isButtonDisabled(btn) {
+    return !btn || !btn.isConnected || Boolean(btn.disabled) || btn.getAttribute('aria-disabled') === 'true';
+  }
+
+  function collectPostLinks() {
+    return new Set([...document.querySelectorAll('a[href*="/status/"]')].map((a) => a.href).filter(Boolean));
+  }
+
+  async function waitForPublishConfirmation(opts) {
+    const o = opts || {};
+    const editor = o.editor || null;
+    const dialog = o.dialog || null;
+    const beforeLinks = o.beforeLinks || new Set();
+    const expectedFull = normalizeComparableText(o.text || '');
+    const expectedAnchor = expectedFull.length > 24 ? expectedFull.slice(0, 24) : expectedFull;
+    const timeout = o.timeout != null ? o.timeout : 18000;
+    const interval = o.interval != null ? o.interval : 250;
+    const isCancelled = typeof o.isCancelled === 'function' ? o.isCancelled : () => false;
+    const end = Date.now() + Math.max(0, timeout);
+
+    while (true) {
+      const observed = [];
+      const notices = [...document.querySelectorAll('[role="alert"], [role="status"], [data-testid="toast"]')];
+      const failure = notices.find((node) => /not sent|failed|try again|something went wrong|发送失败|发布失败|出了点问题|请重试|duplicate|重复/i.test(node.textContent || ''));
+      if (failure) {
+        return {
+          status: 'failed',
+          reason: 'failure_toast',
+          detail: normalizeComparableText(failure.textContent || '').slice(0, 120),
+          evidence: [{ kind: 'failure_toast', strength: 'strong' }],
+        };
+      }
+      const successNotice = notices.find((node) => /your post was sent|post sent|your reply was sent|reply sent|已发送|发布成功|回复成功/i.test(node.textContent || ''));
+      if (successNotice) {
+        const noticeLink = successNotice.querySelector && successNotice.querySelector('a[href*="/status/"]');
+        observed.push({
+          kind: 'success_toast',
+          strength: 'strong',
+          publicUrl: noticeLink && noticeLink.href ? noticeLink.href : null,
+        });
+      }
+      if (expectedAnchor) {
+        const matchedLink = [...document.querySelectorAll('a[href*="/status/"]')]
+          .filter((a) => a.href && !beforeLinks.has(a.href))
+          .find((a) => {
+            const container = a.closest && a.closest('article, div');
+            const body = normalizeComparableText(container ? container.textContent : '');
+            return body && body.includes(expectedAnchor);
+          });
+        if (matchedLink) {
+          observed.push({ kind: 'public_url', strength: 'strong', publicUrl: matchedLink.href });
+        }
+      }
+      if (editor && normalizeComparableText(readEditableValue(editor)) === '') {
+        observed.push({ kind: 'editor_cleared', strength: 'weak' });
+      }
+      const composerClosed = !dialog || !dialog.isConnected || !isVisibleElement(dialog);
+      if (composerClosed) {
+        observed.push({ kind: 'composer_closed', strength: 'weak' });
+      }
+
+      const strong = observed.find((item) => item.strength === 'strong');
+      const weakKinds = new Set(observed.filter((item) => item.strength !== 'strong').map((item) => item.kind));
+      if (strong || weakKinds.size >= 2) {
+        const publicUrl = (observed.find((item) => item.publicUrl) || {}).publicUrl || null;
+        return { status: 'published', publicUrl, evidence: observed };
+      }
+      if (isCancelled() || Date.now() >= end) {
+        return {
+          status: 'needs_check',
+          composerClosed,
+          evidence: observed,
+        };
+      }
+      await sleep(Math.min(interval, Math.max(0, end - Date.now())));
+    }
+  }
+
+  function findInlineEditor(container) {
+    if (!container || !container.querySelector) return null;
+    return container.querySelector('[data-testid="tweetTextarea_0"], [role="textbox"][contenteditable="true"], [contenteditable="true"]');
+  }
+
   async function fillComposerText(text, opts) {
     const clean = String(text || '').trim();
     if (!clean) return { ok: false };
     const o = opts || {};
-    const editor = await openComposer();
-    if (editor) {
-      const head = clean.split('\n')[0].slice(0, 8);
-      if (!(editor.textContent || '').includes(head)) {
-        insertText(editor, clean);
-        if (!(await waitFor(() => (editor.textContent || '').includes(head), 1500))) {
-          editor.focus();
-          document.execCommand('insertText', false, clean);
+    const autoPublish = o.autoPublish === true;
+    const t = o.timings || {};
+    const isReply = Boolean(o.replyToId);
+
+    let editor = null;
+    let publishScope = null;
+    let isInline = false;
+
+    if (o.replyToId) {
+      if (o.inlineComposerEl && o.inlineComposerEl.isConnected) {
+        editor = findInlineEditor(o.inlineComposerEl);
+        if (!editor) {
+          const trigger = o.inlineComposerEl.querySelector('[data-testid="tweetTextarea_0_label"], [role="textbox"], [data-testid="tweetTextarea_0"]')
+            || [...o.inlineComposerEl.querySelectorAll('div, span')].find((el) => !el.closest('button, [role="button"]') && /发布你的回复|Post your reply/i.test(String(el.textContent || '')))
+            || o.inlineComposerEl;
+          try { trigger.click(); } catch {}
+          editor = await waitFor(() => findInlineEditor(o.inlineComposerEl), t.editorTimeout != null ? t.editorTimeout : 2500);
+        }
+        if (editor) {
+          publishScope = o.inlineComposerEl;
+          isInline = true;
         }
       }
-      if ((editor.textContent || '').includes(head)) return { ok: true };
+      if (!editor && o.replyButton && o.replyButton.isConnected) {
+        try { o.replyButton.click(); } catch {}
+        editor = await waitFor(composerEditor, t.editorTimeout != null ? t.editorTimeout : 6000);
+      }
+    } else {
+      editor = await openComposer();
     }
-    const intentUrl = o.quoteUrl
-      ? `https://x.com/intent/post?text=${encodeURIComponent(clean)}&url=${encodeURIComponent(o.quoteUrl)}`
-      : `https://x.com/intent/post?text=${encodeURIComponent(clean)}`;
+
+    if (editor) {
+      const textOk = await fillEditorText(editor, clean, t);
+      if (!autoPublish) {
+        if (textOk) return { ok: true };
+      } else {
+        if (!textOk) return { ok: false, partial: true, stage: 'text', reason: 'text_not_ready' };
+        const settleMs = t.settleBeforeSendMs != null ? t.settleBeforeSendMs : 350;
+        const buttonTimeout = t.buttonTimeout != null ? t.buttonTimeout : 8000;
+        const buttonInterval = t.buttonInterval != null ? t.buttonInterval : 200;
+        const confirmTimeout = t.confirmTimeout != null ? t.confirmTimeout : 12000;
+        const confirmInterval = t.confirmInterval != null ? t.confirmInterval : 200;
+
+        const beforeLinks = collectPostLinks();
+        if (settleMs > 0) await sleep(settleMs);
+
+        let sendButton = null;
+        let readyCount = 0;
+        const btnEnd = Date.now() + Math.max(0, buttonTimeout);
+        while (true) {
+          const cand = findSendButton(editor, publishScope, isReply);
+          if (cand && !isButtonDisabled(cand)) {
+            readyCount = sendButton === cand ? readyCount + 1 : 1;
+            sendButton = cand;
+            if (readyCount >= 2) break;
+          } else {
+            readyCount = 0;
+            sendButton = cand;
+          }
+          if (Date.now() >= btnEnd) break;
+          await sleep(Math.min(buttonInterval, Math.max(0, btnEnd - Date.now())));
+        }
+
+        if (!sendButton || isButtonDisabled(sendButton) || !editableContains(editor, clean)) {
+          return {
+            ok: false,
+            partial: true,
+            stage: 'publish_button',
+            reason: !sendButton ? 'button_not_found' : 'button_disabled',
+          };
+        }
+
+        try {
+          sendButton.click();
+        } catch {
+          return { ok: false, partial: true, stage: 'click', reason: 'click_failed' };
+        }
+
+        const dialog = isInline ? publishScope : ((editor.closest && editor.closest('[role="dialog"]')) || null);
+        const confirm = await waitForPublishConfirmation({
+          editor,
+          dialog,
+          beforeLinks,
+          text: clean,
+          timeout: confirmTimeout,
+          interval: confirmInterval,
+        });
+        if (confirm.status === 'published') {
+          return { ok: true, published: true, publicUrl: confirm.publicUrl || null };
+        }
+        if (confirm.status === 'failed') {
+          return { ok: false, partial: true, stage: 'confirm', reason: confirm.reason, detail: confirm.detail };
+        }
+        return { ok: false, needsCheck: true };
+      }
+    }
+
+    const intentUrl = isReply
+      ? `https://x.com/intent/post?in_reply_to=${encodeURIComponent(o.replyToId)}&text=${encodeURIComponent(clean)}`
+      : (o.quoteUrl
+        ? `https://x.com/intent/post?text=${encodeURIComponent(clean)}&url=${encodeURIComponent(o.quoteUrl)}`
+        : `https://x.com/intent/post?text=${encodeURIComponent(clean)}`);
     window.open(intentUrl, '_blank', 'noopener');
     return { ok: false, intent: true };
   }
 
-  async function postToX(blob, text) {
+  async function postToX(blob, text, opts) {
+    const o = opts || {};
+    const autoPublish = o.autoPublish === true;
+    const onStatus = typeof o.onStatus === 'function' ? o.onStatus : () => {};
+    const isCancelled = typeof o.isCancelled === 'function' ? o.isCancelled : () => false;
+    const t = o.timings || {};
+    const mediaTimeout = t.mediaTimeout != null ? t.mediaTimeout : 12000;
+    const settleBeforeSendMs = t.settleBeforeSendMs != null ? t.settleBeforeSendMs : 1200;
+    const buttonTimeout = t.buttonTimeout != null ? t.buttonTimeout : 20000;
+    const buttonInterval = t.buttonInterval != null ? t.buttonInterval : 250;
+    const confirmTimeout = t.confirmTimeout != null ? t.confirmTimeout : 18000;
+    const confirmInterval = t.confirmInterval != null ? t.confirmInterval : 250;
+
+    const preExistingEditor = composerEditor();
+    if (autoPublish && preExistingEditor) {
+      const existingNorm = normalizeComparableText(readEditableValue(preExistingEditor));
+      const targetNorm = normalizeComparableText(text);
+      const existingRoot = composerRoot(preExistingEditor);
+      if ((existingNorm && existingNorm !== targetNorm) || hasAttachmentPreview(existingRoot)) {
+        return { ok: false, blocked: true, reason: 'composer_occupied' };
+      }
+    }
+
     const file = new File([blob], `bluev-card-${Date.now()}.png`, { type: 'image/png' });
-    const editor = await openComposer();
+    const editor = preExistingEditor || (await openComposer());
     if (editor) {
-      const dialog = editor.closest('[role="dialog"]') || document;
-      const head = text.split('\n')[0].slice(0, 8);
-      if (!(editor.textContent || '').includes(head)) {
-        insertText(editor, text);
-        if (!(await waitFor(() => (editor.textContent || '').includes(head), 1500))) {
-          editor.focus();
-          document.execCommand('insertText', false, text);
+      const dialog = composerRoot(editor);
+      const textOk = await fillEditorText(editor, text, t);
+      if (isCancelled()) return { ok: false, cancelled: true };
+      if (autoPublish && !textOk) {
+        return { ok: false, partial: true, stage: 'text', textOk: false, attached: false };
+      }
+
+      let attached = false;
+      if (attachImage(dialog, file)) {
+        const mediaEnd = Date.now() + Math.max(0, mediaTimeout);
+        while (true) {
+          if (isCancelled()) return { ok: false, cancelled: true };
+          if (findUploadErrorNotice()) {
+            attached = false;
+            break;
+          }
+          if (hasAttachmentPreview(dialog)) {
+            attached = true;
+            break;
+          }
+          if (Date.now() >= mediaEnd) break;
+          await sleep(120);
         }
       }
-      const attached = attachImage(dialog, file) && (await waitFor(() => dialog.querySelector('[data-testid="attachments"] img, [data-testid="attachments"] [style*="blob:"], img[src^="blob:"]'), 6000));
-      const textOk = (editor.textContent || '').includes(head);
-      if (attached && textOk) return { ok: true };
-      return { ok: false, partial: true, attached: !!attached, textOk };
+
+      if (!autoPublish) {
+        if (attached && textOk) return { ok: true };
+        return { ok: false, partial: true, attached: !!attached, textOk };
+      }
+
+      if (!attached) {
+        return {
+          ok: false,
+          partial: true,
+          stage: 'media',
+          reason: findUploadErrorNotice() ? 'upload_failed' : 'media_timeout',
+          textOk: true,
+          attached: false,
+        };
+      }
+
+      if (isCancelled()) return { ok: false, cancelled: true };
+      onStatus('waiting_publish_button');
+      const beforeLinks = collectPostLinks();
+      if (settleBeforeSendMs > 0) await sleep(settleBeforeSendMs);
+      if (isCancelled()) return { ok: false, cancelled: true };
+
+      let sendButton = null;
+      let everFoundButton = false;
+      let readyCount = 0;
+      const btnEnd = Date.now() + Math.max(0, buttonTimeout);
+      while (true) {
+        if (isCancelled()) return { ok: false, cancelled: true };
+        if (findUploadErrorNotice()) {
+          return { ok: false, partial: true, stage: 'media', reason: 'upload_failed', textOk: true, attached: false };
+        }
+        const candidate = findSendButton(editor);
+        if (candidate) everFoundButton = true;
+        if (candidate && !isButtonDisabled(candidate) && !hasUploadProgress(dialog)) {
+          readyCount = sendButton === candidate ? readyCount + 1 : 1;
+          sendButton = candidate;
+          if (readyCount >= 2) break;
+        } else {
+          readyCount = 0;
+          sendButton = candidate;
+        }
+        if (Date.now() >= btnEnd) break;
+        await sleep(Math.min(buttonInterval, Math.max(0, btnEnd - Date.now())));
+      }
+
+      if (!sendButton && !everFoundButton) {
+        return { ok: false, partial: true, stage: 'publish_button', reason: 'button_not_found' };
+      }
+      if (!sendButton || isButtonDisabled(sendButton) || hasUploadProgress(dialog)) {
+        return { ok: false, partial: true, stage: 'publish_button', reason: 'button_disabled' };
+      }
+
+      if (
+        isCancelled() ||
+        !editableContains(editor, text) ||
+        !hasAttachmentPreview(dialog) ||
+        findUploadErrorNotice() ||
+        isButtonDisabled(sendButton)
+      ) {
+        return { ok: false, partial: true, stage: 'precheck', reason: 'state_changed' };
+      }
+
+      onStatus('submitting');
+      try {
+        sendButton.click();
+      } catch (e) {
+        return { ok: false, partial: true, stage: 'click', reason: 'click_failed' };
+      }
+
+      const confirmation = await waitForPublishConfirmation({
+        editor,
+        dialog: editor.closest ? editor.closest('[role="dialog"]') : null,
+        beforeLinks,
+        text,
+        timeout: confirmTimeout,
+        interval: confirmInterval,
+        isCancelled,
+      });
+
+      if (confirmation.status === 'published') {
+        return {
+          ok: true,
+          published: true,
+          publicUrl: confirmation.publicUrl || null,
+          evidence: confirmation.evidence,
+        };
+      }
+      if (confirmation.status === 'failed') {
+        const dialogEl = editor.closest ? editor.closest('[role="dialog"]') : null;
+        return {
+          ok: false,
+          published: false,
+          publishFailed: true,
+          detail: confirmation.detail || '',
+          composerClosed: !dialogEl || !dialogEl.isConnected || !isVisibleElement(dialogEl),
+        };
+      }
+      return {
+        ok: false,
+        published: false,
+        needsCheck: true,
+        composerClosed: Boolean(confirmation.composerClosed),
+      };
     }
     // 找不到发帖框：复制图片到剪贴板，并打开带文案的发帖页
     let copied = false;
@@ -1956,7 +2422,7 @@
       copied = true;
     } catch (e) { /* 剪贴板不可用时只带文案 */ }
     window.open(`https://x.com/intent/post?text=${encodeURIComponent(text)}`, '_blank', 'noopener');
-    return { ok: false, intent: true, copied };
+    return { ok: false, intent: true, copied, autoPublish };
   }
 
   /* ---------- 弹窗 ---------- */
@@ -1985,15 +2451,13 @@
 .dk .pv-stage { box-shadow: 0 6px 22px rgba(0,0,0,.35); }
 .pv img { position: absolute; inset: 0; display: block; width: 100%; height: 100%; object-fit: contain; border-radius: 12px; opacity: 0; transition: opacity .24s ease; }
 .pv img.ready { opacity: 1; }
-.ld { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; border-radius: 12px; background: #f7f9f9; color: #536471; font-size: 13px; box-sizing: border-box; transition: opacity .24s ease; }
-.dk .ld { background: #16181c; color: #8b98a5; }
+.ld { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; border-radius: 12px; background: #16181c; color: #8b98a5; font-size: 13px; box-sizing: border-box; transition: opacity .24s ease; }
 .ld.out { opacity: 0; pointer-events: none; }
 .ld-waves { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; z-index: 0; }
 .ld-edge-blur { position: absolute; inset: 0; filter: blur(10px); opacity: .9; pointer-events: none; z-index: 1; }
 .ld-edge { box-sizing: border-box; position: absolute; inset: 0; padding: 6px; border-radius: 12px; background: linear-gradient(115deg,#bc82f3,#f5b9ea,#8d9fff,#ff6778,#ffba71,#c686ff,#bc82f3); background-size: 300% 300%; -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0); -webkit-mask-composite: xor; mask-composite: exclude; animation: ld-glow 4.5s linear infinite alternate; pointer-events: none; z-index: 1; }
 .ld-edge-crisp { padding: 2px; opacity: .92; }
-.ld-copy { position: relative; z-index: 2; display: inline-flex; align-items: center; gap: 8px; padding: 9px 15px; border-radius: 999px; background: rgba(255,255,255,.92); border: 1px solid rgba(15,20,25,.08); box-shadow: 0 4px 16px rgba(15,20,25,.08); color: #0f1419; font: 600 12px/1.3 ${FONT}; }
-.dk .ld-copy { background: rgba(22,24,28,.88); border-color: rgba(255,255,255,.12); color: #e7e9ea; box-shadow: 0 6px 20px rgba(0,0,0,.35); }
+.ld-copy { position: relative; z-index: 2; display: inline-flex; align-items: center; gap: 8px; padding: 9px 15px; border-radius: 999px; background: rgba(22,24,28,.88); border: 1px solid rgba(255,255,255,.12); box-shadow: 0 6px 20px rgba(0,0,0,.35); color: #e7e9ea; font: 600 12px/1.3 ${FONT}; }
 .ld-spin { width: 14px; height: 14px; flex: none; border-radius: 50%; border: 2px solid rgba(29,155,240,.22); border-top-color: #1d9bf0; animation: ld-spin .8s linear infinite; box-sizing: border-box; }
 @media (prefers-reduced-motion: reduce) { .ld-edge, .ld-spin { animation: none; } }
 .side { width: 344px; flex: none; display: flex; flex-direction: column; gap: 10px; min-height: 0; }
@@ -2041,21 +2505,45 @@
 .tail.slide { transition: left .22s cubic-bezier(.34, 1.35, .64, 1), opacity .15s, background .15s, border-color .15s; }
 .txt { position: relative; z-index: 1; flex: 1; width: 100%; height: 100%; min-height: 150px;
   box-sizing: border-box; resize: none; border: 0; background: transparent;
-  color: #0f1419; padding: 13px 13px 44px; font: 400 13px/1.55 ${FONT}; outline: none; }
+  color: #0f1419; padding: 13px 14px 44px 13px; font: 400 13px/1.55 ${FONT}; outline: none; }
+.txt::-webkit-scrollbar { width: 6px; }
+.txt::-webkit-scrollbar-track { background: transparent; }
+.txt::-webkit-scrollbar-thumb { background: transparent; border-radius: 999px; }
+.txt.xp-scrolling::-webkit-scrollbar-thumb { background: rgba(83,100,113,.26); }
+.txt::-webkit-scrollbar-thumb:hover { background: rgba(83,100,113,.42); }
+.txt::-webkit-scrollbar-thumb:active { background: rgba(83,100,113,.54); }
 .dk .txt { color: #e7e9ea; }
+.dk .txt.xp-scrolling::-webkit-scrollbar-thumb { background: rgba(139,152,165,.32); }
+.dk .txt::-webkit-scrollbar-thumb:hover { background: rgba(139,152,165,.48); }
+.dk .txt::-webkit-scrollbar-thumb:active { background: rgba(139,152,165,.6); }
 @media (max-width: 680px) {
-  .dlg { width: min(460px, calc(100vw - 32px)); overflow-y: auto; }
-  .main { flex-direction: column; gap: 12px; }
+  .dlg { width: min(460px, calc(100vw - 32px)); overflow: hidden; }
+  .hd { flex: none; }
+  .main { flex-direction: column; gap: 12px; overflow-y: auto; overscroll-behavior-y: contain; padding-right: 10px; }
+  .main::-webkit-scrollbar { width: 6px; }
+  .main::-webkit-scrollbar-track { background: transparent; }
+  .main::-webkit-scrollbar-thumb { background: transparent; border-radius: 999px; }
+  .main.xp-scrolling::-webkit-scrollbar-thumb { background: rgba(83,100,113,.26); }
+  .main::-webkit-scrollbar-thumb:hover { background: rgba(83,100,113,.42); }
+  .main::-webkit-scrollbar-thumb:active { background: rgba(83,100,113,.54); }
+  .dk .main.xp-scrolling::-webkit-scrollbar-thumb { background: rgba(139,152,165,.32); }
+  .dk .main::-webkit-scrollbar-thumb:hover { background: rgba(139,152,165,.48); }
+  .dk .main::-webkit-scrollbar-thumb:active { background: rgba(139,152,165,.6); }
+  .pv { flex: none; }
   .pv-stage { width: min(100%, calc(320px * var(--poster-w, 1080) / var(--poster-h, 1478))); max-height: 320px; }
   .side { width: 100%; }
   .tpl { padding: 7px 3px 6px; }
   .tpl-ic { width: 32px; height: 32px; }
   .bubble, .txt { min-height: 120px; }
+  .ft { flex-wrap: wrap; justify-content: flex-end; gap: 8px; }
+  .ft { flex: none; padding-top: 10px; border-top: 1px solid #eff3f4; }
+  .dk .ft { border-top-color: #2f3336; }
+  .msg { flex: 1 0 100%; }
 }
 .ft { display: flex; align-items: center; gap: 10px; }
 .msg { flex: 1; font-size: 12px; color: #536471; min-height: 16px; }
 .msg.ok { color: #00a36c; } .msg.err { color: #c77700; }
-button.b { height: 40px; padding: 0 16px; border-radius: 20px; font: 700 14px ${FONT}; cursor: pointer; display: inline-flex; align-items: center; gap: 7px;
+button.b { height: 40px; padding: 0 16px; border-radius: 20px; font: 700 14px ${FONT}; cursor: pointer; display: inline-flex; align-items: center; gap: 7px; white-space: nowrap; flex: none;
   border: 1px solid #cfd9de; background: #fff; color: #0f1419; transition: background .15s, transform .1s, opacity .22s ease; }
 .dk button.b { background: transparent; color: #e7e9ea; border-color: #536471; }
 button.b:hover { background: #f2f4f5; } .dk button.b:hover { background: rgba(255,255,255,.08); }
@@ -2065,8 +2553,10 @@ button.b.pri:hover { background: #1a8cd8; }
 button.b:disabled { opacity: .55; cursor: default; }
 @keyframes spin { to { transform: rotate(360deg); } }
 button.b[hidden] { display: none; }
-button.b.pri.loading { opacity: .88; cursor: progress; }
+button.b.loading { opacity: .88; cursor: progress; }
 .spin { width: 15px; height: 15px; border-radius: 50%; border: 2px solid rgba(255,255,255,.38); border-top-color: #fff; animation: spin .75s linear infinite; box-sizing: border-box; flex: none; }
+.b:not(.pri) .spin { border-color: rgba(15,20,25,.2); border-top-color: currentColor; }
+.dk .b:not(.pri) .spin { border-color: rgba(255,255,255,.24); border-top-color: currentColor; }
 `;
   const IC_DL = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11M7 10l5 5 5-5M5 20h14"/></svg>';
   const IC_X = '<svg viewBox="0 0 24 24" width="15" height="15" fill="currentColor" aria-hidden="true"><path d="M18.24 2.25h3.31l-7.23 8.26 8.5 11.24h-6.66l-5.21-6.82-5.97 6.82H1.68l7.73-8.84L1.25 2.25h6.83l4.71 6.23zm-1.16 17.52h1.83L7.08 4.13H5.12z"/></svg>';
@@ -2074,8 +2564,48 @@ button.b.pri.loading { opacity: .88; cursor: progress; }
   let hostEl = null;
   let prevOverflow = null;
   let stopLoadingWaves = null;
+  let stopAutoHideScrollbars = null;
   let activeOnClose = null;
   let activeOnPosted = null;
+
+  function bindAutoHideScrollbars(root, delayMs = 1100) {
+    if (!root || typeof root.addEventListener !== 'function') return () => {};
+    const timers = new Map();
+    const reveal = (el) => {
+      if (!el || !el.classList) return;
+      el.classList.add('xp-scrolling');
+      const prev = timers.get(el);
+      if (prev) clearTimeout(prev);
+      timers.set(el, setTimeout(() => {
+        timers.delete(el);
+        el.classList.remove('xp-scrolling');
+      }, delayMs));
+    };
+    const onScroll = (ev) => {
+      const el = ev && ev.target;
+      if (el && el.nodeType === 1) reveal(el);
+    };
+    const onWheel = (ev) => {
+      let cur = ev && ev.target;
+      while (cur && cur.nodeType === 1) {
+        if (cur.matches && cur.matches('.txt, .main')) {
+          if (cur.scrollHeight > cur.clientHeight + 1 || cur.scrollWidth > cur.clientWidth + 1) {
+            reveal(cur);
+            return;
+          }
+        }
+        cur = cur.parentElement;
+      }
+    };
+    root.addEventListener('scroll', onScroll, true);
+    root.addEventListener('wheel', onWheel, { passive: true });
+    return () => {
+      root.removeEventListener('scroll', onScroll, true);
+      root.removeEventListener('wheel', onWheel);
+      timers.forEach((id) => clearTimeout(id));
+      timers.clear();
+    };
+  }
 
   function startLoadingWaves(container, dark) {
     if (!container) return () => {};
@@ -2161,6 +2691,10 @@ button.b.pri.loading { opacity: .88; cursor: progress; }
       stopLoadingWaves();
       stopLoadingWaves = null;
     }
+    if (stopAutoHideScrollbars) {
+      stopAutoHideScrollbars();
+      stopAutoHideScrollbars = null;
+    }
     const onCloseCb = activeOnClose;
     activeOnClose = null;
     activeOnPosted = null;
@@ -2232,12 +2766,14 @@ button.b.pri.loading { opacity: .88; cursor: progress; }
           <div class="ft">
             <span class="msg"></span>
             <button class="b" data-act="save" disabled>${IC_DL}${L('保存到本地', 'Save image')}</button>
-            <button class="b pri" data-act="post" disabled>${IC_X}${L('发布到 X', 'Post to X')}</button>
+            <button class="b" data-act="fill" disabled>${IC_X}${L('填入到 X', 'Fill in X')}</button>
+            <button class="b pri" data-act="post" disabled>${IC_X}${L('一键 X 发布', '1-Click Post')}</button>
           </div>
         </div>
       </div>`;
     document.documentElement.appendChild(hostEl);
-    stopLoadingWaves = startLoadingWaves(sh.querySelector('.ld'), !!(opts && opts.dark));
+    stopLoadingWaves = startLoadingWaves(sh.querySelector('.ld'), true);
+    stopAutoHideScrollbars = bindAutoHideScrollbars(sh);
     prevOverflow = { html: document.documentElement.style.overflow, body: document.body ? document.body.style.overflow : '' };
     document.documentElement.style.overflow = 'hidden';
     if (document.body) document.body.style.overflow = 'hidden';
@@ -2382,24 +2918,48 @@ button.b.pri.loading { opacity: .88; cursor: progress; }
     });
 
     const saveBtn = sh.querySelector('[data-act="save"]');
+    const fillBtn = sh.querySelector('[data-act="fill"]');
     const postBtn = sh.querySelector('[data-act="post"]');
-    let posting = false;
-    const setPosting = (on) => {
-      posting = on;
-      postBtn.disabled = on;
-      postBtn.classList.toggle('loading', on);
-      postBtn.setAttribute('aria-busy', on ? 'true' : 'false');
-      postBtn.innerHTML = on
-        ? `<span class="spin" aria-hidden="true"></span>${L('正在前往 X…', 'Opening X…')}`
-        : `${IC_X}${L('发布到 X', 'Post to X')}`;
-      saveBtn.hidden = on;
+    let busy = null; // null | 'fill' | 'post' | 'published'
+    let postLockedAfterNeedsCheck = false;
+    const setBusy = (mode) => {
+      busy = mode;
+      const isBusy = Boolean(mode);
+      saveBtn.disabled = isBusy;
+      fillBtn.disabled = isBusy;
+      postBtn.disabled = isBusy || postLockedAfterNeedsCheck;
+
+      fillBtn.classList.toggle('loading', mode === 'fill');
+      fillBtn.setAttribute('aria-busy', mode === 'fill' ? 'true' : 'false');
+      fillBtn.innerHTML = mode === 'fill'
+        ? `<span class="spin" aria-hidden="true"></span>${L('正在填入 X…', 'Filling X…')}`
+        : `${IC_X}${L('填入到 X', 'Fill in X')}`;
+
+      postBtn.classList.toggle('loading', mode === 'post');
+      postBtn.setAttribute('aria-busy', mode === 'post' ? 'true' : 'false');
+      if (mode === 'post') {
+        postBtn.innerHTML = `<span class="spin" aria-hidden="true"></span>${L('正在发布…', 'Posting…')}`;
+      } else if (mode === 'published') {
+        postBtn.innerHTML = `${IC_X}${L('已发布 ✓', 'Posted ✓')}`;
+      } else {
+        postBtn.innerHTML = `${IC_X}${L('一键 X 发布', '1-Click Post')}`;
+      }
+
+      saveBtn.hidden = isBusy;
+      fillBtn.hidden = mode === 'post' || mode === 'published';
+      postBtn.hidden = mode === 'fill';
     };
 
     saveBtn.addEventListener('click', () => {
-      if (posting) return;
+      if (busy) return;
       const a = document.createElement('a');
-      const t = new Date();
-      const ymd = `${t.getFullYear()}${String(t.getMonth() + 1).padStart(2, '0')}${String(t.getDate()).padStart(2, '0')}`;
+      const T = TZ();
+      const ymd = d.tz && T && typeof T.dayKey === 'function'
+        ? T.dayKey(Date.now(), d.tz).replace(/-/g, '')
+        : (() => {
+          const t = new Date();
+          return `${t.getFullYear()}${String(t.getMonth() + 1).padStart(2, '0')}${String(t.getDate()).padStart(2, '0')}`;
+        })();
       const prefix = d.cardType === 'exposure'
         ? (d.scope === 'today' ? L('蓝V大神-今日曝光', 'XGuru-today-views') : L('蓝V大神-近7天曝光', 'XGuru-7d-views'))
         : L('蓝V大神', 'XGuru');
@@ -2410,18 +2970,19 @@ button.b.pri.loading { opacity: .88; cursor: progress; }
       a.remove();
       say(L('已保存到下载文件夹', 'Saved to your Downloads'), 'ok');
     });
-    postBtn.addEventListener('click', async () => {
-      if (posting) return;
-      setPosting(true);
+
+    fillBtn.addEventListener('click', async () => {
+      if (busy) return;
+      setBusy('fill');
       saveLastTemplateId(activeId);
       say('');
       const currentText = (txtEl.value || '').trim() || postText(d, activeId);
       let r;
       try {
-        r = await postToX(blob, currentText);
+        r = await postToX(blob, currentText, { autoPublish: false });
       } catch (e) {
         if (!hostEl) return;
-        setPosting(false);
+        setBusy(null);
         say(L('打开发帖框失败，请稍后重试', 'Could not open the X composer'), 'err');
         return;
       }
@@ -2432,8 +2993,8 @@ button.b.pri.loading { opacity: .88; cursor: progress; }
         if (typeof onPostedCb === 'function') onPostedCb();
         return;
       }
+      setBusy(null);
       if (r.intent) {
-        // 弹窗尚未关闭：保持发布按钮 loading 状态与保存按钮隐藏
         say(
           r.copied
             ? L('已打开发帖页，图片已复制，按 ⌘V / Ctrl+V 粘贴即可', 'Composer opened. Image copied — paste it with ⌘V / Ctrl+V')
@@ -2442,9 +3003,128 @@ button.b.pri.loading { opacity: .88; cursor: progress; }
         );
       }
     });
+
+    postBtn.addEventListener('click', async () => {
+      if (busy || postLockedAfterNeedsCheck) return;
+      setBusy('post');
+      saveLastTemplateId(activeId);
+      say(L('正在打开发帖框并填入图文…', 'Opening composer and attaching card…'));
+      const currentText = (txtEl.value || '').trim() || postText(d, activeId);
+      let r;
+      try {
+        r = await postToX(blob, currentText, {
+          autoPublish: true,
+          isCancelled: () => !hostEl,
+          onStatus: (stage) => {
+            if (!hostEl) return;
+            if (stage === 'waiting_publish_button') {
+              say(L('图文已填入，等待图片上传完成…', 'Card attached, waiting for upload…'));
+            } else if (stage === 'submitting') {
+              say(L('正在提交发布到 X…', 'Publishing to X…'));
+            }
+          },
+        });
+      } catch (e) {
+        if (!hostEl) return;
+        setBusy(null);
+        say(L('一键发布失败，请改用「填入到 X」或稍后重试', '1-click post failed — try Fill in X or retry'), 'err');
+        return;
+      }
+      if (!hostEl) return;
+      if (r.ok && r.published) {
+        setBusy('published');
+        say(L('已一键发布到 X ✓', 'Posted to X ✓'), 'ok');
+        const onPostedCb = activeOnPosted;
+        setTimeout(() => {
+          if (!hostEl) return;
+          close();
+          if (typeof onPostedCb === 'function') onPostedCb();
+        }, 1200);
+        return;
+      }
+      if (r.blocked && r.reason === 'composer_occupied') {
+        setBusy(null);
+        say(L('X 发帖框已有未发送内容，为避免覆盖请先处理后再试', 'X composer already has an unsent draft — clear or post it first'), 'err');
+        return;
+      }
+      if (r.intent) {
+        setBusy(null);
+        say(
+          r.copied
+            ? L('当前页未找到发帖框，已打开发帖页并复制图片，请粘贴后发布', 'Opened compose page & copied image — paste and post manually')
+            : L('当前页未找到发帖框，已打开发帖页，请手动添加图片并发布', 'Opened compose page — attach the image and post manually'),
+          'err',
+        );
+        return;
+      }
+      if (r.needsCheck) {
+        postLockedAfterNeedsCheck = true;
+        setBusy(null);
+        say(
+          r.composerClosed
+            ? L('已提交发布但未确认回执，请到个人主页核对是否已发出（避免重复发布）', 'Submitted, awaiting confirmation — check your profile before retrying')
+            : L('已触发发布但未确认结果，请关闭弹窗检查 X 发帖框（避免重复发布）', 'Publish clicked, awaiting confirmation — close modal to check X composer'),
+          'err',
+        );
+        return;
+      }
+      if (r.publishFailed) {
+        setBusy(null);
+        say(
+          r.detail
+            ? L(`X 返回发布失败：${r.detail}`, `X reported publish failure: ${r.detail}`)
+            : L('X 返回发布失败，请检查发帖框后重试', 'X reported publish failure — check the composer and retry'),
+          'err',
+        );
+        return;
+      }
+      if (r.partial) {
+        setBusy(null);
+        if (r.stage === 'text') {
+          say(L('文案未能稳定写入 X 发帖框，已停止发布', 'Could not verify post text in X composer — stopped before posting'), 'err');
+        } else if (r.stage === 'media') {
+          say(
+            r.reason === 'upload_failed'
+              ? L('图片上传失败，已停止发布，可改用「填入到 X」', 'Image upload failed — stopped before posting; try Fill in X')
+              : L('图片预览未就绪，已停止发布，可改用「填入到 X」', 'Image preview timed out — stopped before posting; try Fill in X'),
+            'err',
+          );
+        } else if (r.stage === 'publish_button') {
+          say(
+            r.reason === 'button_disabled'
+              ? L('X 发布按钮长时间不可用，已停止自动发布，可点击「填入到 X」检查', 'X Post button stayed disabled — stopped; click Fill in X to inspect')
+              : L('未找到 X 发布按钮，已填入图文请改用「填入到 X」', 'X Post button not found — click Fill in X to review'),
+            'err',
+          );
+        } else {
+          say(L('发帖框状态变化，已停止发布，请检查或改用「填入到 X」', 'Composer state changed — stopped before posting; try Fill in X'), 'err');
+        }
+        return;
+      }
+      setBusy(null);
+      say(L('未能完成一键发布，请稍后重试', 'Could not complete 1-click post — please retry'), 'err');
+    });
   }
 
-  const api = { open, fillComposerText, startLoadingWaves, postTemplates, orderTemplates, postText, collect, collectExposure, posterMetrics, draw, storeUrl };
+  const api = {
+    open,
+    fillComposerText,
+    postToX,
+    findSendButton,
+    findFileInput,
+    editableContains,
+    normalizeComparableText,
+    waitForPublishConfirmation,
+    startLoadingWaves,
+    postTemplates,
+    orderTemplates,
+    postText,
+    collect,
+    collectExposure,
+    posterMetrics,
+    draw,
+    storeUrl,
+  };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else root.XP = Object.assign(root.XP || {}, { share: api });
 })(typeof globalThis !== 'undefined' ? globalThis : this);

@@ -160,6 +160,14 @@
     const replies = Math.max(0, Number(legacy.reply_count) || 0);
     const bookmarks = Math.max(0, Number(legacy.bookmark_count) || 0);
     const isReply = !!(legacy.in_reply_to_status_id_str || legacy.in_reply_to_user_id_str);
+    const qRes = (tweet.quoted_status_result && tweet.quoted_status_result.result) ||
+      (tweet.quotedStatusResult && tweet.quotedStatusResult.result) || null;
+    const qTw = qRes && (qRes.tweet || qRes);
+    const quotedStatusId = String(
+      legacy.quoted_status_id_str ||
+      (qTw && (qTw.rest_id || (qTw.legacy && qTw.legacy.id_str))) ||
+      ''
+    );
     const authorHandle = user.handle || '';
     const url = authorHandle ? `https://x.com/${authorHandle}/status/${id}` : `https://x.com/i/web/status/${id}`;
 
@@ -185,6 +193,7 @@
       isReply,
       isRetweet,
       isArticle,
+      quotedStatusId,
       url,
     };
   }
@@ -211,7 +220,8 @@
       const res = (obj.tweet_results && obj.tweet_results.result) ||
         (obj.tweetResult && obj.tweetResult.result) ||
         (obj.tweetResults && obj.tweetResults.result) ||
-        (obj.quoted_status_result && obj.quoted_status_result.result);
+        (obj.quoted_status_result && obj.quoted_status_result.result) ||
+        (obj.quotedStatusResult && obj.quotedStatusResult.result);
       if (res) {
         const item = extractTweetResult(res);
         if (item && !promotedIds.has(item.id)) {
@@ -258,6 +268,214 @@
     const score = Math.min(100, Math.round(velocityScore + engagementScore + rtScore + bmScore));
 
     return { velocity, engRate, score };
+  }
+
+  const VELOCITY_TIERS = [
+    { id: 'sprout', min: 0, zh: '刚发芽', en: 'Sprout' },
+    { id: 'surging', min: 1000, zh: '起量中', en: 'Trending' },
+    { id: 'viral', min: 10000, zh: '核爆级', en: 'Viral' },
+  ];
+
+  /** 按曝光流速划分 3 档势能等级（<1K 绿 / 1K–10K 橙 / >=10K 红） */
+  function classifyVelocityTier(velocity) {
+    const v = Number(velocity) || 0;
+    if (v >= 10000) return 'viral';
+    if (v >= 1000) return 'surging';
+    return 'sprout';
+  }
+
+  /** 格式化曝光流速展示（如 341/h、1.8k/h、128k/h、1.2M/h） */
+  function formatVelocity(v) {
+    const n = Math.max(0, Number(v) || 0);
+    if (n < 1000) return `${Math.round(n)}/h`;
+    if (n < 1000000) {
+      const k = n / 1000;
+      const s = k >= 100 ? String(Math.round(k)) : k.toFixed(1).replace(/\.0$/, '');
+      return `${s}k/h`;
+    }
+    const m = n / 1000000;
+    const s = m >= 100 ? String(Math.round(m)) : m.toFixed(1).replace(/\.0$/, '');
+    return `${s}M/h`;
+  }
+
+  /** 生成单条推文的纯本地流速洞察、情绪状态语与数据归因 */
+  function buildVelocityInsight(tweet, now, lang) {
+    const ts = Number.isFinite(now) ? now : Date.now();
+    const isEn = String(lang || 'zh').toLowerCase().startsWith('en');
+    const createdAt = Number(tweet && tweet.createdAt) || ts;
+    const ageMs = Math.max(0, ts - createdAt);
+    const views = Math.max(0, Number(tweet && tweet.views) || 0);
+    const likes = Math.max(0, Number(tweet && tweet.likes) || 0);
+    const retweets = Math.max(0, Number(tweet && tweet.retweets) || 0);
+    const replies = Math.max(0, Number(tweet && tweet.replies) || 0);
+    const bookmarks = Math.max(0, Number(tweet && tweet.bookmarks) || 0);
+
+    const sc = scoreTweet(tweet, ts);
+    const velocity = sc.velocity;
+    const engRate = sc.engRate;
+    const score = sc.score;
+    const tier = classifyVelocityTier(velocity);
+    const velocityLabel = formatVelocity(velocity);
+    const bmRatio = likes > 0 ? bookmarks / likes : 0;
+    const rtRatio = likes > 0 ? retweets / likes : 0;
+    const replyRatio = likes > 0 ? replies / likes : 0;
+
+    const moodMap = {
+      sprout: isEn ? 'Warming up' : '刚冒头，还在热身',
+      surging: isEn ? 'Trending fast' : '正在起量，势头很猛',
+      viral: isEn ? 'Going viral!' : '流量起飞！超级大爆款',
+    };
+    const tierMood = moodMap[tier] || moodMap.sprout;
+
+    let attribution;
+    if (likes >= 5 && bmRatio >= 0.35) {
+      const pct = Math.round(bmRatio * 100);
+      attribution = isEn ? `Save-heavy · ${pct}% save/like` : `干货收藏型 · 藏赞比 ${pct}%`;
+    } else if (likes >= 5 && rtRatio >= 0.28) {
+      const pct = Math.round(rtRatio * 100);
+      attribution = isEn ? `Share-driven · ${pct}% RT/like` : `裂变传播型 · 转赞比 ${pct}%`;
+    } else if (likes >= 5 && replyRatio >= 0.35) {
+      attribution = isEn ? 'High-debate · active replies' : '强讨论型 · 评论活跃';
+    } else if (views >= 200 && engRate >= 0.05) {
+      const pct = (engRate * 100).toFixed(1);
+      attribution = isEn ? `Strong engagement · ${pct}%` : `高互动拉动 · 互动率 ${pct}%`;
+    } else if (velocity >= 2000) {
+      attribution = isEn ? 'Algo boost · rapid reach' : '算法强推中 · 曝光增速极快';
+    } else if (ageMs < 2 * HOUR_MS) {
+      attribution = isEn ? 'Fresh post · early momentum' : '发布初期 · 观察首波势能';
+    } else {
+      attribution = isEn ? 'Steady organic pace' : '自然扩散 · 势能平稳';
+    }
+
+    return {
+      velocity,
+      velocityLabel,
+      score,
+      tier,
+      tierMood,
+      attribution,
+      engRate,
+      bmRatio,
+      rtRatio,
+      replyRatio,
+      ageMs,
+      views,
+      likes,
+      retweets,
+      replies,
+      bookmarks,
+      createdAt,
+    };
+  }
+
+  /** 解析 DOM aria-label 或缩写计数（支持 K/M/B 与 万/亿） */
+  function parseCompactMetricCount(raw) {
+    const s = String(raw || '').trim();
+    if (!s) return 0;
+    const m = s.match(/(\d+(?:[.,\s\u00a0\u202f]\d{3})*(?:[.,]\d+)?|\d+(?:\.\d+)?)(?:\s*([KMBkmb](?![A-Za-z])|[万亿]))?/);
+    if (!m) return 0;
+    let numStr = m[1].replace(/[\s\u00a0\u202f]/g, '');
+    const unit = m[2] ? m[2].toUpperCase() : '';
+    if (unit) {
+      if (numStr.includes(',') && !numStr.includes('.')) {
+        const parts = numStr.split(',');
+        numStr = parts.length === 2 && parts[1].length <= 2 ? `${parts[0]}.${parts[1]}` : parts.join('');
+      } else {
+        numStr = numStr.replace(/,/g, '');
+      }
+      const val = parseFloat(numStr);
+      if (!Number.isFinite(val)) return 0;
+      const mult = unit === 'K' ? 1e3 : unit === 'M' ? 1e6 : unit === 'B' ? 1e9 : unit === '万' ? 1e4 : unit === '亿' ? 1e8 : 1;
+      return Math.round(val * mult);
+    }
+    const cleanInt = numStr.replace(/[.,]/g, '');
+    const n = parseInt(cleanInt, 10);
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  }
+
+  /** 未命中 GraphQL 缓存时，从推文 DOM 节点提取基础计数与 Snowflake 时间作为兜底 */
+  function extractDomTweetMetrics(target, now) {
+    if (!target || !target.tweetContainer) return null;
+    const container = target.tweetContainer;
+    const tweetId = String((target.linkInfo && target.linkInfo.id) || '').trim();
+
+    const isOwnNode = (el) => {
+      if (!el) return false;
+      if (typeof el.closest === 'function') {
+        const owner = el.closest('article[data-testid="tweet"], article');
+        if (owner && owner !== container) return false;
+      }
+      return true;
+    };
+
+    const queryOwn = (selector) => {
+      if (typeof container.querySelectorAll !== 'function') return null;
+      const list = container.querySelectorAll(selector);
+      for (let i = 0; i < list.length; i++) {
+        if (isOwnNode(list[i])) return list[i];
+      }
+      return null;
+    };
+
+    const readElMetric = (el) => {
+      if (!el) return 0;
+      const aria = typeof el.getAttribute === 'function' ? el.getAttribute('aria-label') : '';
+      const fromAria = parseCompactMetricCount(aria);
+      if (fromAria > 0) return fromAria;
+      return parseCompactMetricCount(el.textContent || '');
+    };
+
+    const findByAria = (re) => {
+      if (typeof container.querySelectorAll !== 'function') return null;
+      const nodes = container.querySelectorAll('a[aria-label], button[aria-label]');
+      for (let i = 0; i < nodes.length; i++) {
+        const el = nodes[i];
+        if (!isOwnNode(el)) continue;
+        const aria = typeof el.getAttribute === 'function' ? String(el.getAttribute('aria-label') || '') : '';
+        if (re.test(aria)) return el;
+      }
+      return null;
+    };
+
+    const viewsEl = queryOwn('a[href*="/analytics"], [data-testid="analytics"]') ||
+      findByAria(/\bviews?\b|次查看|浏览|观看/i);
+    const likesEl = queryOwn('[data-testid="like"], [data-testid="unlike"], [data-engagement-action="like"]') ||
+      findByAria(/\blikes?\b|喜欢|点赞/i);
+    const rtsEl = queryOwn('[data-testid="retweet"], [data-testid="unretweet"], [data-engagement-action="retweet"]') ||
+      findByAria(/\breposts?\b|\bretweets?\b|转[发帖]/i);
+    const repliesEl = queryOwn('[data-testid="reply"], [data-engagement-action="reply"]') ||
+      findByAria(/\brepl(?:y|ies)\b|回复/i);
+    const bmEl = queryOwn('[data-testid="bookmark"], [data-testid="removeBookmark"], [data-engagement-action="bookmark"]') ||
+      findByAria(/\bbookmarks?\b|书签|收藏/i);
+
+    const views = readElMetric(viewsEl);
+    if (!views) return null;
+
+    let createdAt = 0;
+    const timeEl = target.timeEl || queryOwn('time[datetime]');
+    if (timeEl && typeof timeEl.getAttribute === 'function') {
+      const dt = timeEl.getAttribute('datetime');
+      if (dt) {
+        const ms = Date.parse(dt);
+        if (Number.isFinite(ms) && ms > 0) createdAt = ms;
+      }
+    }
+    if (!createdAt && tweetId) {
+      createdAt = parseTweetCreatedAt(null, tweetId);
+    }
+    const maxFuture = (Number.isFinite(now) ? now : Date.now()) + DAY_MS;
+    if (!createdAt || createdAt > maxFuture) return null;
+
+    return {
+      id: tweetId,
+      views,
+      likes: readElMetric(likesEl),
+      retweets: readElMetric(rtsEl),
+      replies: readElMetric(repliesEl),
+      bookmarks: readElMetric(bmEl),
+      createdAt,
+      fromDom: true,
+    };
   }
 
   function tokenizeText(text) {
@@ -474,12 +692,18 @@
     RADAR_WINDOW_MS,
     RADAR_MAX_ITEMS,
     RADAR_MIN_VIEWS,
+    VELOCITY_TIERS,
     promotedTweetIdFrom,
     extractTweetTranslation,
     pickDisplayText,
     extractTweetResult,
     extractTimelineTweets,
     scoreTweet,
+    classifyVelocityTier,
+    formatVelocity,
+    buildVelocityInsight,
+    parseCompactMetricCount,
+    extractDomTweetMetrics,
     extractCreatorProfile,
     matchRelevance,
     mergeRadar,

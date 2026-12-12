@@ -116,15 +116,17 @@
     // 最近一两天：日数据还没出来，X 先给按小时回填的总曝光（不区分认证用户）
     const recent = {};
     const recentHourlyMap = {};
+    const backfillHourlyMap = {};
     const backfill = r.hourly_backfill || r.hourlyBackfill || [];
     for (const p of backfill) {
       const engType = p.engagement_type || p.engagementType;
       if (engType !== 'Displayed' || typeof p.timestamp !== 'number') continue;
+      const c = Number(p.count || 0);
+      const hTs = Math.floor(p.timestamp / 3600000) * 3600000;
+      backfillHourlyMap[hTs] = (backfillHourlyMap[hTs] || 0) + c;
       const d = isoDay(p.timestamp);
       if (daily[d]) continue;
-      const c = Number(p.count || 0);
       recent[d] = (recent[d] || 0) + c;
-      const hTs = Math.floor(p.timestamp / 3600000) * 3600000;
       const dm = recentHourlyMap[d] || (recentHourlyMap[d] = {});
       dm[hTs] = (dm[hTs] || 0) + c;
     }
@@ -139,6 +141,10 @@
       }
       recentHourly[d] = series;
     }
+    const backfillHourly = Object.keys(backfillHourlyMap)
+      .map(Number)
+      .sort((a, b) => a - b)
+      .map((ts) => ({ ts, imp: backfillHourlyMap[ts] || 0 }));
     const vf = r.verified_follower_count != null ? r.verified_follower_count : r.verifiedFollowerCount;
     const relCounts = r.relationship_counts || r.relationshipCounts;
     const followersRaw = relCounts ? (relCounts.followers != null ? relCounts.followers : relCounts.followersCount) : undefined;
@@ -152,6 +158,7 @@
       daily,
       recent,
       recentHourly,
+      backfillHourly,
       verifiedFollowers: vf == null ? undefined : Number(vf),
       followers: followersRaw == null ? undefined : Number(followersRaw),
       userId: userId ? String(userId) : undefined,
@@ -720,6 +727,137 @@
     return parseOcrLines(lines);
   }
 
+  function readProtoVarint(buf, pos) {
+    let lo = 0;
+    let hi = 0;
+    let shift = 0;
+    let i = pos;
+    while (i < buf.length && shift < 64) {
+      const b = buf[i++];
+      const low = b & 0x7f;
+      if (shift < 28) lo |= low << shift;
+      else if (shift === 28) {
+        lo |= (low & 0x0f) << 28;
+        hi |= low >>> 4;
+      } else {
+        hi |= low << (shift - 32);
+      }
+      if ((b & 0x80) === 0) {
+        const val = (hi >>> 0) * 4294967296 + (lo >>> 0);
+        return { val, next: i };
+      }
+      shift += 7;
+    }
+    return null;
+  }
+
+  function readProtoFloat32LE(buf, pos) {
+    if (pos + 4 > buf.length) return null;
+    const dv = new DataView(buf.buffer, buf.byteOffset + pos, 4);
+    return dv.getFloat32(0, true);
+  }
+
+  function walkProtoFields(buf, fn) {
+    let i = 0;
+    while (i < buf.length) {
+      const tag = readProtoVarint(buf, i);
+      if (!tag) break;
+      i = tag.next;
+      const field = Math.floor(tag.val / 8);
+      const wire = tag.val & 7;
+      if (wire === 0) {
+        const v = readProtoVarint(buf, i);
+        if (!v) break;
+        i = v.next;
+        fn(field, wire, v.val);
+      } else if (wire === 1) {
+        if (i + 8 > buf.length) break;
+        i += 8;
+      } else if (wire === 2) {
+        const len = readProtoVarint(buf, i);
+        if (!len || len.val < 0 || len.next + len.val > buf.length) break;
+        const sub = buf.subarray(len.next, len.next + len.val);
+        i = len.next + len.val;
+        fn(field, wire, sub);
+      } else if (wire === 5) {
+        const f = readProtoFloat32LE(buf, i);
+        if (f == null) break;
+        i += 4;
+        fn(field, wire, f);
+      } else {
+        break;
+      }
+    }
+  }
+
+  function decodeProtoTimestampMs(sub) {
+    let sec = 0;
+    walkProtoFields(sub, (field, wire, val) => {
+      if (field === 1 && wire === 0 && Number.isFinite(val)) sec = val;
+    });
+    return sec > 1e9 ? Math.round(sec * 1000) : null;
+  }
+
+  /**
+   * 解析 `grok.com/grok_api_v2.GrokBuildBilling/GetGrokCreditsConfig` 的 gRPC-Web 响应：
+   * 返回 { ok, usedPct, remainingPct, periodStartMs, resetAtMs }。
+   */
+  function parseGrokCreditsConfig(input) {
+    const fail = { ok: false };
+    const buf = typeof input === 'string' ? decodeBase64Bytes(input) : toUint8Array(input);
+    if (!buf || buf.length < 5 || buf[0] !== 0x00) return fail;
+    const frameLen = ((buf[1] << 24) | (buf[2] << 16) | (buf[3] << 8) | buf[4]) >>> 0;
+    if (!frameLen || 5 + frameLen > buf.length) return fail;
+    const payload = buf.subarray(5, 5 + frameLen);
+
+    let cfgBuf = null;
+    walkProtoFields(payload, (field, wire, val) => {
+      if (field === 1 && wire === 2 && !cfgBuf) cfgBuf = val;
+    });
+    if (!cfgBuf || !cfgBuf.length) return fail;
+
+    let usedPctRaw = null;
+    let periodStartMs = null;
+    let resetAtMs = null;
+    let fallbackStartMs = null;
+    let fallbackResetMs = null;
+
+    walkProtoFields(cfgBuf, (field, wire, val) => {
+      if (field === 1 && wire === 5 && Number.isFinite(val)) {
+        usedPctRaw = val;
+      } else if (field === 4 && wire === 2) {
+        const ms = decodeProtoTimestampMs(val);
+        if (ms) periodStartMs = ms;
+      } else if (field === 5 && wire === 2) {
+        const ms = decodeProtoTimestampMs(val);
+        if (ms) resetAtMs = ms;
+      } else if (field === 8 && wire === 2) {
+        walkProtoFields(val, (sf, sw, sv) => {
+          if (sf === 2 && sw === 2) {
+            const ms = decodeProtoTimestampMs(sv);
+            if (ms) fallbackStartMs = ms;
+          } else if (sf === 3 && sw === 2) {
+            const ms = decodeProtoTimestampMs(sv);
+            if (ms) fallbackResetMs = ms;
+          }
+        });
+      }
+    });
+
+    if (usedPctRaw == null || !Number.isFinite(usedPctRaw) || usedPctRaw < 0 || usedPctRaw > 100) {
+      return fail;
+    }
+    const usedPct = Math.max(0, Math.min(100, Math.round(usedPctRaw)));
+    const remainingPct = Math.max(0, Math.min(100, 100 - usedPct));
+    return {
+      ok: true,
+      usedPct,
+      remainingPct,
+      periodStartMs: periodStartMs || fallbackStartMs || null,
+      resetAtMs: resetAtMs || fallbackResetMs || null,
+    };
+  }
+
   function refreshVariablesObj(op, vars, now, opts) {
     if (!vars || typeof vars !== 'object') return false;
     const ts = typeof now === 'number' && Number.isFinite(now) ? now : Date.now();
@@ -830,7 +968,7 @@
   }
 
   const api = {
-    parseOverview, parseContent, parseArticleTitles, parseOcrLines, parseOcrJson, extractJetfuelStrings, parseOcrJetfuel, refreshTemplateUrl, refreshTemplate, isAllowedPanelRoute, classifyProgress, extractDisplayNameFromLines,
+    parseOverview, parseContent, parseArticleTitles, parseOcrLines, parseOcrJson, extractJetfuelStrings, parseOcrJetfuel, parseGrokCreditsConfig, refreshTemplateUrl, refreshTemplate, isAllowedPanelRoute, classifyProgress, extractDisplayNameFromLines,
     isAnalyticsPaywall, isOcrPremiumRow, classifyOcrRequirementIcon, parseMoney, parseDate, parseCount, isoDay, DAY,
   };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;

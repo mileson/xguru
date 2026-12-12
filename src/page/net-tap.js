@@ -48,7 +48,15 @@
   const RADAR_SYNC_DONE = 'xguru:radar-sync-done';
   const BM_FETCH_REQ = 'xguru:bm-fetch-req';
   const BM_FETCH_DONE = 'xguru:bm-fetch-done';
+  const TWEET_CTX_CAPTURE_MSG = 'xguru:tweet-ctx-capture';
+  const TWEET_CTX_REQ = 'xguru:tweet-ctx-req';
+  const TWEET_CTX_DONE = 'xguru:tweet-ctx-done';
+  const RG_FETCH_REQ = 'xguru:reply-guard-fetch-req';
+  const RG_FETCH_DONE = 'xguru:reply-guard-fetch-done';
+  const RG_SEND_REQ = 'xguru:reply-guard-send-req';
+  const RG_SEND_DONE = 'xguru:reply-guard-send-done';
   const GROK_ADD_RE = /\/2\/grok\/add_response\.json(?:\?|$)/;
+  const NOTIFICATIONS_REST_RE = /\/(?:i\/api\/)?2\/notifications\/[^?]+\.json(?:\?|$)/i;
   const DEFAULT_BEARER = 'Bearer AAAAAAAAAAAAAAAAAAAAANRILgAAAAAAnNwIzUejRCOuH5E6I8xnZz4puTs%3D1Zv7ttfk8LF81IUq16cHjhLTvJu4FA33AGWWjCpTnA';
   const TIMELINE_OP_CANONICAL = {
     hometimeline: 'HomeTimeline',
@@ -57,10 +65,24 @@
     searchtimeline: 'SearchTimeline',
     explorepage: 'ExplorePage',
     usertweets: 'UserTweets',
+    usertweetsandreplies: 'UserTweetsAndReplies',
+    usermedia: 'UserMedia',
+    userhighlightstweets: 'UserHighlightsTweets',
     useroriginalstimeline: 'UserOriginalsTimeline',
     userbyscreenname: 'UserByScreenName',
+    bookmarks: 'Bookmarks',
+    bookmarksearchtimeline: 'BookmarkSearchTimeline',
+    likes: 'Likes',
+    communitytweetstimeline: 'CommunityTweetsTimeline',
   };
   const SAVE_TIMELINE_TPL_OPS = new Set(['HomeTimeline', 'HomeLatestTimeline', 'UserTweets', 'UserOriginalsTimeline', 'UserByScreenName']);
+  const CTX_OP_CANONICAL = {
+    tweetdetail: 'TweetDetail',
+    tweetresultbyrestid: 'TweetResultByRestId',
+    notificationstimeline: 'NotificationsTimeline',
+  };
+  const SAVE_CTX_TPL_OPS = new Set(['TweetDetail', 'TweetResultByRestId', 'NotificationsTimeline']);
+  let capturedCreateTweet = null;
   const DEFAULT_GQL_FEATURES = {
     rweb_tipjar_consumption_enabled: true,
     responsive_web_graphql_exclude_directive_enabled: true,
@@ -133,6 +155,29 @@
     return TIMELINE_OP_CANONICAL[gql.opName.toLowerCase()] || null;
   }
 
+  function matchContextOp(url) {
+    const gql = extractGqlInfo(url);
+    if (gql) {
+      const low = gql.opName.toLowerCase();
+      if (CTX_OP_CANONICAL[low]) return CTX_OP_CANONICAL[low];
+      if (low.startsWith('notifications')) return gql.opName;
+    }
+    const u = parseXUrl(url);
+    if (u && NOTIFICATIONS_REST_RE.test(u.pathname)) return 'NotificationsRest';
+    return null;
+  }
+
+  function forwardTweetCtx(url, body, tpl, op) {
+    if (!op || !body) return;
+    postCapture({
+      source: TWEET_CTX_CAPTURE_MSG,
+      op,
+      url: String(url),
+      body,
+      tpl: SAVE_CTX_TPL_OPS.has(op) ? (tpl || null) : null,
+    });
+  }
+
   function readHeaderValue(raw, targetName) {
     if (!raw) return null;
     const lkTarget = targetName.toLowerCase();
@@ -152,7 +197,14 @@
   }
 
   function captureGrokTxHeader(url, rawHeaders) {
-    if (!url || !GROK_ADD_RE.test(String(url))) return;
+    if (!url) return;
+    const s = String(url);
+    const gql = extractGqlInfo(s);
+    if (gql && gql.opName && gql.opName.toLowerCase() === 'grokaccountjwtquery') {
+      const qm = /\/graphql\/([^/]+)\//.exec(s);
+      if (qm && qm[1]) window.__xguruGrokJwtQueryId = qm[1];
+    }
+    if (!GROK_ADD_RE.test(s)) return;
     const tx = readHeaderValue(rawHeaders, 'x-client-transaction-id');
     if (typeof tx === 'string' && tx.length > 16) {
       window.__xguruCapturedGrokTxId = tx;
@@ -403,6 +455,7 @@
       const method = ((init && init.method) || (isReq && input.method) || 'GET').toUpperCase();
       const op = url ? matchOp(String(url)) : null;
       const tlOp = !op && url ? matchTimelineOp(String(url)) : null;
+      const ctxOp = !op && !tlOp && url ? matchContextOp(String(url)) : null;
       if (op) {
         const headers = Object.assign(
           {},
@@ -430,7 +483,35 @@
           const rst = res.headers && res.headers.get ? res.headers.get('x-rate-limit-reset') : null;
           return res.clone().text().then((t) => forwardTimeline(url, t, tpl, tlOp, rem, rst, false));
         }).catch(() => {});
+      } else if (ctxOp) {
+        const headers = Object.assign(
+          {},
+          isReq ? pickHeaders(input.headers) : {},
+          init && init.headers ? pickHeaders(init.headers) : {}
+        );
+        const body = init && typeof init.body === 'string' ? init.body : null;
+        const tpl = SAVE_CTX_TPL_OPS.has(ctxOp) ? { url: String(url), method, headers, body } : null;
+        p.then((res) => {
+          if (!res || !res.ok) return;
+          return res.clone().text().then((t) => forwardTweetCtx(url, t, tpl, ctxOp));
+        }).catch(() => {});
       } else if (url) {
+        const gInfo = extractGqlInfo(String(url));
+        if (gInfo && gInfo.opName && gInfo.opName.toLowerCase() === 'createtweet' && method === 'POST' && init && typeof init.body === 'string') {
+          try {
+            const bodyObj = JSON.parse(init.body);
+            const u = parseXUrl(String(url));
+            const qm = u && /\/graphql\/([^/]+)\//.exec(u.pathname);
+            if (qm) {
+              capturedCreateTweet = {
+                queryId: qm[1],
+                origin: u.origin,
+                prefix: u.pathname.startsWith('/i/api/') ? '/i/api/graphql' : '/graphql',
+                features: bodyObj && bodyObj.features && typeof bodyObj.features === 'object' ? bodyObj.features : null,
+              };
+            }
+          } catch (e) { /* 忽略模板解析失败 */ }
+        }
         reportUnmatchedGql(String(url), method);
       }
     } catch (e) {
@@ -449,6 +530,7 @@
       const mUpper = String(method || 'GET').toUpperCase();
       const op = sUrl ? matchOp(sUrl) : null;
       const tlOp = !op && sUrl ? matchTimelineOp(sUrl) : null;
+      const ctxOp = !op && !tlOp && sUrl ? matchContextOp(sUrl) : null;
       if (op) {
         this.__xguru = { op, url: sUrl, method: mUpper, headers: {}, body: null };
         this.addEventListener('load', () => {
@@ -477,9 +559,22 @@
             else if (this.responseType === 'json') forwardTimeline(sUrl, JSON.stringify(this.response), tpl, tlOp, rem, rst, false);
           } catch (e) { /* 忽略 */ }
         });
+      } else if (ctxOp) {
+        this.__xguru = { op: ctxOp, isCtx: true, url: sUrl, method: mUpper, headers: {}, body: null };
+        this.addEventListener('load', () => {
+          try {
+            if (this.status < 200 || this.status >= 300) return;
+            const tpl = SAVE_CTX_TPL_OPS.has(ctxOp) ? { url: sUrl, method: mUpper, headers: this.__xguru.headers, body: this.__xguru.body } : null;
+            if (this.responseType === '' || this.responseType === 'text') forwardTweetCtx(sUrl, this.responseText, tpl, ctxOp);
+            else if (this.responseType === 'json') forwardTweetCtx(sUrl, JSON.stringify(this.response), tpl, ctxOp);
+          } catch (e) { /* 忽略 */ }
+        });
       } else {
         this.__xguru = GROK_ADD_RE.test(sUrl) ? { grokUrl: sUrl, headers: {} } : null;
-        if (sUrl) reportUnmatchedGql(sUrl, mUpper);
+        if (sUrl) {
+          captureGrokTxHeader(sUrl, null);
+          reportUnmatchedGql(sUrl, mUpper);
+        }
       }
     } catch (e) {
       /* 忽略 */
@@ -607,6 +702,8 @@
       }
     } catch (e) { /* 保留原 features */ }
   }
+
+  window.__xguruFindGqlOp = (opName) => findResourceOp(opName) || findWebpackOp(opName);
 
   async function buildGqlRequestUrl(opName, variables, savedTpl) {
     const varsJson = JSON.stringify(variables || {});
@@ -758,6 +855,176 @@
         });
       } catch (e) {
         reply({ ok: false, status: 0, reason: 'network_error' });
+      }
+      return;
+    }
+    if (ev.data.source === TWEET_CTX_REQ) {
+      const { id, tweetId, parentTweetId, templates, targetLang } = ev.data;
+      const reply = (payload) => window.postMessage(Object.assign({ source: TWEET_CTX_DONE, id }, payload), location.origin);
+      try {
+        let lastStatus = 0;
+        let reason = 'no_template';
+        if (tweetId) {
+          const detailSpec = await buildGqlRequestUrl('TweetDetail', {
+            focalTweetId: String(tweetId),
+            with_rux_injections: false,
+            rankingMode: 'Relevance',
+            includePromotedContent: false,
+            withCommunity: true,
+            withQuickPromoteEligibilityTweetFields: true,
+            withBirdwatchNotes: true,
+            withVoice: true,
+          }, templates && templates.TweetDetail);
+          if (detailSpec) {
+            const dRes = await callXJson(detailSpec, 'GET', undefined, targetLang);
+            lastStatus = dRes.status || 0;
+            if (dRes.ok && dRes.text) {
+              reply({ ok: true, status: dRes.status, op: 'TweetDetail', body: dRes.text, tpl: detailSpec });
+              return;
+            }
+            reason = `http_${lastStatus}`;
+          }
+        }
+        if (parentTweetId) {
+          const restSpec = await buildGqlRequestUrl('TweetResultByRestId', {
+            tweetId: String(parentTweetId),
+            withCommunity: false,
+            includePromotedContent: false,
+            withVoice: false,
+          }, templates && templates.TweetResultByRestId);
+          if (restSpec) {
+            const rRes = await callXJson(restSpec, 'GET', undefined, targetLang);
+            lastStatus = rRes.status || lastStatus;
+            if (rRes.ok && rRes.text) {
+              reply({ ok: true, status: rRes.status, op: 'TweetResultByRestId', body: rRes.text, tpl: restSpec });
+              return;
+            }
+            reason = `http_${rRes.status || 0}`;
+          }
+        }
+        reply({ ok: false, status: lastStatus, reason });
+      } catch (e) {
+        reply({ ok: false, status: 0, reason: 'network_error' });
+      }
+      return;
+    }
+    if (ev.data.source === RG_FETCH_REQ) {
+      const { id, templates, targetLang } = ev.data;
+      const reply = (payload) => window.postMessage(Object.assign({ source: RG_FETCH_DONE, id }, payload), location.origin);
+      try {
+        let lastStatus = 0;
+        const restUrl = `${location.origin}/i/api/2/notifications/mentions.json?include_profile_interstitial_type=1&include_blocking=1&include_blocked_by=1&include_followed_by=1&include_want_retweets=1&include_mute_edge=1&include_can_dm=1&include_can_media_tag=1&include_ext_is_blue_verified=1&include_ext_verified_type=1&include_ext_profile_image_shape=1&skip_status=1&cards_platform=Web-12&include_cards=1&include_ext_alt_text=true&include_ext_limited_action_results=true&include_quote_count=true&include_reply_count=1&tweet_mode=extended&include_ext_views=true&count=40`;
+        const restRes = await callXJson({ url: restUrl, headers: {} }, 'GET', undefined, targetLang);
+        lastStatus = restRes.status || 0;
+        if (restRes.ok && restRes.text && restRes.text.length > 20) {
+          reply({
+            ok: true,
+            status: restRes.status,
+            op: 'NotificationsRest',
+            body: restRes.text,
+            rateRemaining: restRes.rateRemaining != null ? Number(restRes.rateRemaining) : null,
+            rateReset: restRes.rateReset != null ? Number(restRes.rateReset) : null,
+          });
+          return;
+        }
+        const ntSpec = await buildGqlRequestUrl('NotificationsTimeline', {
+          timeline_type: 'Mentions',
+          count: 40,
+        }, templates && templates.NotificationsTimeline);
+        if (ntSpec) {
+          const ntRes = await callXJson(ntSpec, 'GET', undefined, targetLang);
+          lastStatus = ntRes.status || lastStatus;
+          if (ntRes.ok && ntRes.text) {
+            reply({
+              ok: true,
+              status: ntRes.status,
+              op: 'NotificationsTimeline',
+              body: ntRes.text,
+              rateRemaining: ntRes.rateRemaining != null ? Number(ntRes.rateRemaining) : null,
+              rateReset: ntRes.rateReset != null ? Number(ntRes.rateReset) : null,
+            });
+            return;
+          }
+        }
+        reply({ ok: false, status: lastStatus, reason: lastStatus ? `http_${lastStatus}` : 'no_notifications_endpoint' });
+      } catch (e) {
+        reply({ ok: false, status: 0, reason: 'network_error' });
+      }
+      return;
+    }
+    if (ev.data.source === RG_SEND_REQ) {
+      const { id, replyToId, text, targetLang } = ev.data;
+      const reply = (payload) => window.postMessage(Object.assign({ source: RG_SEND_DONE, id, replyToId }, payload), location.origin);
+      try {
+        const cleanText = String(text || '').trim();
+        const inReplyTo = String(replyToId || '').trim();
+        if (!cleanText || !inReplyTo) {
+          reply({ ok: false, status: 400, error: 'missing_params' });
+          return;
+        }
+        const opMeta = capturedCreateTweet || findWebpackOp('CreateTweet') || findResourceOp('CreateTweet');
+        if (!opMeta || !opMeta.queryId) {
+          reply({ ok: false, status: 0, error: 'no_create_tweet_op' });
+          return;
+        }
+        const features = Object.assign({}, DEFAULT_GQL_FEATURES, (opMeta.features && typeof opMeta.features === 'object') ? opMeta.features : {});
+        const featureKeys = (opMeta.metadata && opMeta.metadata.featureSwitches) || [];
+        for (const k of featureKeys) {
+          if (!Object.prototype.hasOwnProperty.call(features, k)) features[k] = true;
+        }
+        const prefix = (opMeta.origin || location.origin) + (opMeta.prefix || '/i/api/graphql');
+        const url = `${prefix}/${opMeta.queryId}/CreateTweet`;
+        const payload = {
+          variables: {
+            tweet_text: cleanText,
+            reply: {
+              in_reply_to_tweet_id: inReplyTo,
+              exclude_reply_user_ids: [],
+            },
+            dark_request: false,
+            media: {
+              media_entities: [],
+              possibly_sensitive: false,
+            },
+            semantic_annotation_ids: [],
+          },
+          features,
+          queryId: opMeta.queryId,
+        };
+        const res = await callXJson({ url, headers: { 'content-type': 'application/json' } }, 'POST', JSON.stringify(payload), targetLang);
+        if (!res.ok) {
+          let errMsg = `http_${res.status || 0}`;
+          try {
+            const j = JSON.parse(res.text || '{}');
+            if (j && Array.isArray(j.errors) && j.errors[0] && j.errors[0].message) {
+              errMsg = String(j.errors[0].message);
+            }
+          } catch (e) { /* 保留状态码 */ }
+          reply({
+            ok: false,
+            status: res.status || 0,
+            rateLimited: res.status === 429 || Number(res.rateRemaining) === 0,
+            error: errMsg,
+          });
+          return;
+        }
+        let postedId = '';
+        let apiErr = '';
+        try {
+          const j = JSON.parse(res.text || '{}');
+          if (Array.isArray(j.errors) && j.errors[0] && j.errors[0].message && !(j.data && j.data.create_tweet)) {
+            apiErr = String(j.errors[0].message);
+          }
+          const twRes = j && j.data && j.data.create_tweet && j.data.create_tweet.tweet_results && j.data.create_tweet.tweet_results.result;
+          if (twRes && twRes.rest_id) postedId = String(twRes.rest_id);
+        } catch (e) { /* 忽略解析细节 */ }
+        if (apiErr) {
+          reply({ ok: false, status: res.status || 200, error: apiErr });
+          return;
+        }
+        reply({ ok: true, status: res.status || 200, tweetId: postedId });
+      } catch (e) {
+        reply({ ok: false, status: 0, error: (e && e.message) || 'network_error' });
       }
       return;
     }

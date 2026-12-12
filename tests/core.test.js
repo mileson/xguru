@@ -535,7 +535,9 @@ test('设置页隐藏底栏，主面板显示"距下次发放内容奖励"', () 
   a = S.mergeOcr(a, { status: 'enrolled', total: 10, nextPayoutDate: '2026-12-18', payouts: [{ date: '2026-12-04', amount: 10 }], progress: [] }, now);
   const m = V.buildModel(a, Object.assign({}, S.DEFAULT_SETTINGS), now);
   assert.ok(!V.render(m, { showSettings: true }).includes('class="foot"'));
+  assert.ok(!V.render(m, { showSettings: true }).includes('data-act="sync-now"'));
   const main = V.render(m, { collapsed: false });
+  assert.ok(main.includes('data-act="sync-now"'));
   assert.ok(main.includes('class="foot"'));
   assert.ok(main.includes('距下次发放内容奖励'));
 });
@@ -1623,7 +1625,7 @@ test('E.todayPostBreakdown、E.rangePostBreakdown 与 V.renderExposureModal 正�
   acct.postSnaps = postSnaps;
   acct.updated.content = now;
 
-  const mZh = V.buildModel(acct, Object.assign({}, S.DEFAULT_SETTINGS, { lang: 'zh' }), now);
+  const mZh = V.buildModel(acct, Object.assign({}, S.DEFAULT_SETTINGS, { lang: 'zh', timezone: 'UTC' }), now);
   const cardZh = V.render(mZh, { collapsed: false });
   assert.ok(cardZh.includes('data-act="open-exposure" data-v="today"'));
   assert.ok(cardZh.includes('data-act="open-exposure" data-v="7d"'));
@@ -1662,7 +1664,7 @@ test('E.todayPostBreakdown、E.rangePostBreakdown 与 V.renderExposureModal 正�
     { id: 'old_x', kind: 'post', createdAt: Date.parse('2026-11-28T06:00:00Z'), text: '老帖', media: 'none', impressions: 10000, engagements: 100, likes: 10, replies: 1, reposts: 2, bookmarks: 3, follows: 0 },
   ];
   noSnapAcct.updated.content = now;
-  const mNoSnap = V.buildModel(noSnapAcct, Object.assign({}, S.DEFAULT_SETTINGS, { lang: 'zh' }), now);
+  const mNoSnap = V.buildModel(noSnapAcct, Object.assign({}, S.DEFAULT_SETTINGS, { lang: 'zh', timezone: 'UTC' }), now);
   const modalNoSnap = V.renderExposureModal(mNoSnap, { scope: 'today', kind: 'all' });
   assert.ok(modalNoSnap.includes('3,543'));
   assert.ok(modalNoSnap.includes('+55'));
@@ -1684,7 +1686,7 @@ test('E.todayPostBreakdown、E.rangePostBreakdown 与 V.renderExposureModal 正�
       },
     },
   });
-  const mFirst = V.buildModel(firstSnapAcct, Object.assign({}, S.DEFAULT_SETTINGS, { lang: 'zh' }), now);
+  const mFirst = V.buildModel(firstSnapAcct, Object.assign({}, S.DEFAULT_SETTINGS, { lang: 'zh', timezone: 'UTC' }), now);
   const modalFirst = V.renderExposureModal(mFirst, { scope: 'today', kind: 'all' });
   assert.ok(modalFirst.includes('建基准前老帖'));
   assert.ok(!modalFirst.includes('共 2 条'));
@@ -1706,7 +1708,7 @@ test('E.todayPostBreakdown、E.rangePostBreakdown 与 V.renderExposureModal 正�
     follows: 0,
   }));
   const manyAcct = Object.assign({}, acct, { posts: manyPosts });
-  const mManyZh = V.buildModel(manyAcct, Object.assign({}, S.DEFAULT_SETTINGS, { lang: 'zh' }), now);
+  const mManyZh = V.buildModel(manyAcct, Object.assign({}, S.DEFAULT_SETTINGS, { lang: 'zh', timezone: 'UTC' }), now);
   const p1 = V.renderExposureModal(mManyZh, { scope: '7d', kind: 'all', mode: 'published', page: 1 });
   assert.ok(!p1.includes('已记'), '7d gains button should not show day count');
   assert.ok(!p1.includes('共 65 条'));
@@ -1793,7 +1795,7 @@ test('E.todayPostBreakdown、E.rangePostBreakdown 与 V.renderExposureModal 正�
 
   // < 3 小时点且仅有 1 个同步点时展示 Stage 1 等待卡片（不含 SVG 曲线）
   const fewHourlyAcct = Object.assign({}, hourlyAcct, { recentHourly: { '2026-12-10': parsedOv.recentHourly['2026-12-10'].slice(0, 2) } });
-  const mFewHourly = V.buildModel(fewHourlyAcct, Object.assign({}, S.DEFAULT_SETTINGS, { lang: 'zh' }), now);
+  const mFewHourly = V.buildModel(fewHourlyAcct, Object.assign({}, S.DEFAULT_SETTINGS, { lang: 'zh', timezone: 'UTC' }), now);
   const stage1 = V.renderExposureModal(mFewHourly, { scope: 'today', kind: 'all' });
   assert.ok(stage1.includes('exp-chart-wait'));
   assert.ok(!stage1.includes('exp-chart-svg'));
@@ -1817,7 +1819,7 @@ test('E.todayPostBreakdown、E.rangePostBreakdown 与 V.renderExposureModal 正�
   S.recordTodayTrace(traceAcct, { '2026-12-10': 5850 }, tS1 + 15 * 60000);
   assert.equal(traceAcct.todayTrace['2026-12-06'], undefined);
 
-  const mTraceZh = V.buildModel(traceAcct, Object.assign({}, S.DEFAULT_SETTINGS, { lang: 'zh' }), tS1 + 15 * 60000);
+  const mTraceZh = V.buildModel(traceAcct, Object.assign({}, S.DEFAULT_SETTINGS, { lang: 'zh', timezone: 'UTC' }), tS1 + 15 * 60000);
   const stage2 = V.renderExposureModal(mTraceZh, { scope: 'today', kind: 'all' });
   assert.ok(stage2.includes('exp-chart-svg'));
   assert.ok(stage2.includes('今日实时走势'));
@@ -1833,7 +1835,7 @@ test('E.todayPostBreakdown、E.rangePostBreakdown 与 V.renderExposureModal 正�
   derivedAcct = S.mergeOverview(derivedAcct, { daily, recent: { '2026-12-10': 3400 }, recentHourly: {} }, hBase + 3600000);
   derivedAcct = S.mergeOverview(derivedAcct, { daily, recent: { '2026-12-10': 6100 }, recentHourly: {} }, hBase + 2 * 3600000);
   derivedAcct = S.mergeOverview(derivedAcct, { daily, recent: { '2026-12-10': 7900 }, recentHourly: {} }, hBase + 3 * 3600000);
-  const mDerivedZh = V.buildModel(derivedAcct, Object.assign({}, S.DEFAULT_SETTINGS, { lang: 'zh' }), hBase + 3 * 3600000);
+  const mDerivedZh = V.buildModel(derivedAcct, Object.assign({}, S.DEFAULT_SETTINGS, { lang: 'zh', timezone: 'UTC' }), hBase + 3 * 3600000);
   const stage3Derived = V.renderExposureModal(mDerivedZh, { scope: 'today', kind: 'all' });
   assert.ok(stage3Derived.includes('今日逐小时走势'));
   assert.ok(stage3Derived.includes('每小时新增 · 本地记录'));
@@ -1841,7 +1843,7 @@ test('E.todayPostBreakdown、E.rangePostBreakdown 与 V.renderExposureModal 正�
   assert.ok(stage3Derived.includes('2,700'));
 
   // 6 个小时点显示今日逐小时走势图（无指标切换按钮）
-  const mHourlyZh = V.buildModel(hourlyAcct, Object.assign({}, S.DEFAULT_SETTINGS, { lang: 'zh' }), now);
+  const mHourlyZh = V.buildModel(hourlyAcct, Object.assign({}, S.DEFAULT_SETTINGS, { lang: 'zh', timezone: 'UTC' }), now);
   const todayChart6 = V.renderExposureModal(mHourlyZh, { scope: 'today', kind: 'all' });
   assert.ok(todayChart6.includes('class="exp-chart"'));
   assert.ok(todayChart6.includes('今日逐小时走势'));
@@ -1854,20 +1856,20 @@ test('E.todayPostBreakdown、E.rangePostBreakdown 与 V.renderExposureModal 正�
   // 18 个小时点时加 dense 类且 X 轴抽稀至 <= 7 个标签
   const series18 = Array.from({ length: 18 }, (_, i) => ({ ts: hBase + i * 3600000, imp: 300 + i * 120 }));
   const denseAcct = Object.assign({}, hourlyAcct, { recentHourly: { '2026-12-10': series18 } });
-  const mDenseZh = V.buildModel(denseAcct, Object.assign({}, S.DEFAULT_SETTINGS, { lang: 'zh' }), now);
+  const mDenseZh = V.buildModel(denseAcct, Object.assign({}, S.DEFAULT_SETTINGS, { lang: 'zh', timezone: 'UTC' }), now);
   const todayChart18 = V.renderExposureModal(mDenseZh, { scope: 'today', kind: 'all' });
   assert.ok(todayChart18.includes('class="exp-chart dense"'));
   const xSection = todayChart18.split('class="exp-chart-x">')[1].split('</div>')[0];
   const xLabels = xSection.match(/<span /g) || [];
   assert.ok(xLabels.length <= 7 && xLabels.length >= 4, `Expected 4-7 thinned X labels, got ${xLabels.length}`);
 
-  const mEn = V.buildModel(hourlyAcct, Object.assign({}, S.DEFAULT_SETTINGS, { lang: 'en' }), now);
+  const mEn = V.buildModel(hourlyAcct, Object.assign({}, S.DEFAULT_SETTINGS, { lang: 'en', timezone: 'UTC' }), now);
   const modalTodayEn = V.renderExposureModal(mEn, { scope: 'today', kind: 'all' });
-  const modalStage1En = V.renderExposureModal(V.buildModel(fewHourlyAcct, Object.assign({}, S.DEFAULT_SETTINGS, { lang: 'en' }), now), { scope: 'today', kind: 'all' });
-  const modalStage2En = V.renderExposureModal(V.buildModel(traceAcct, Object.assign({}, S.DEFAULT_SETTINGS, { lang: 'en' }), tS1 + 15 * 60000), { scope: 'today', kind: 'all' });
+  const modalStage1En = V.renderExposureModal(V.buildModel(fewHourlyAcct, Object.assign({}, S.DEFAULT_SETTINGS, { lang: 'en', timezone: 'UTC' }), now), { scope: 'today', kind: 'all' });
+  const modalStage2En = V.renderExposureModal(V.buildModel(traceAcct, Object.assign({}, S.DEFAULT_SETTINGS, { lang: 'en', timezone: 'UTC' }), tS1 + 15 * 60000), { scope: 'today', kind: 'all' });
   const modal7dEn = V.renderExposureModal(mEn, { scope: '7d', kind: 'all', mode: 'delta', chartMetric: 'imp' });
-  const modalNoSnapEn = V.renderExposureModal(V.buildModel(noSnapAcct, Object.assign({}, S.DEFAULT_SETTINGS, { lang: 'en' }), now), { scope: 'today', kind: 'all' });
-  const mManyEn = V.buildModel(manyAcct, Object.assign({}, S.DEFAULT_SETTINGS, { lang: 'en' }), now);
+  const modalNoSnapEn = V.renderExposureModal(V.buildModel(noSnapAcct, Object.assign({}, S.DEFAULT_SETTINGS, { lang: 'en', timezone: 'UTC' }), now), { scope: 'today', kind: 'all' });
+  const mManyEn = V.buildModel(manyAcct, Object.assign({}, S.DEFAULT_SETTINGS, { lang: 'en', timezone: 'UTC' }), now);
   const modalPagedEn = V.renderExposureModal(mManyEn, { scope: '7d', kind: 'all', mode: 'published', page: 2 });
   assert.ok(modalTodayEn.includes('for reference only'));
   assert.ok(modalTodayEn.includes('Hourly trend (today)'));
@@ -2561,7 +2563,7 @@ test('今日与近 7 天曝光明细弹窗渲染分享按钮，并支持 collect
 
   try {
     // 1) 弹窗 HTML 含分享图片按钮（中英文 × 今日/近7天）
-    const mZh = V.buildModel(acct, Object.assign({}, S.DEFAULT_SETTINGS, { lang: 'zh' }), now);
+    const mZh = V.buildModel(acct, Object.assign({}, S.DEFAULT_SETTINGS, { lang: 'zh', timezone: 'UTC' }), now);
     const modalTodayZh = V.renderExposureModal(mZh, { scope: 'today', kind: 'all', page: 1 });
     assert.ok(modalTodayZh.includes('data-act="exp-share"'));
     assert.ok(modalTodayZh.includes('分享图片'));
@@ -2569,7 +2571,7 @@ test('今日与近 7 天曝光明细弹窗渲染分享按钮，并支持 collect
     assert.ok(modal7dZh.includes('data-act="exp-share"'));
     assert.ok(modal7dZh.includes('分享图片'));
 
-    const mEn = V.buildModel(acct, Object.assign({}, S.DEFAULT_SETTINGS, { lang: 'en' }), now);
+    const mEn = V.buildModel(acct, Object.assign({}, S.DEFAULT_SETTINGS, { lang: 'en', timezone: 'UTC' }), now);
     const modalTodayEn = V.renderExposureModal(mEn, { scope: 'today', kind: 'all', page: 1 });
     assert.ok(modalTodayEn.includes('data-act="exp-share"'));
     assert.ok(modalTodayEn.includes('<span>Share</span>'));
